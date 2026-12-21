@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"math"
@@ -21,18 +22,34 @@ const (
 )
 
 var (
-	scratchpadTextCacheTTL = 60 * time.Second
-	scratchpadNow          = time.Now
+	scratchpadTextCacheMaxTotalBytes = 16 << 20 // 16 MiB aggregate byte budget across all cached text entries
+	scratchpadTextCacheTTL           = 60 * time.Second
+	scratchpadNow                    = time.Now
 )
 
 type cachedScratchpadText struct {
+	key       string
 	text      string
 	expiresAt time.Time
+	elem      *list.Element
 }
 
 type scratchpadTextCache struct {
-	mu      sync.Mutex
-	entries map[string]cachedScratchpadText
+	mu         sync.Mutex
+	entries    map[string]*cachedScratchpadText
+	order      *list.List // front = least recently used, back = most recently used
+	totalBytes int
+}
+
+func (c *scratchpadTextCache) removeLocked(e *cachedScratchpadText) {
+	delete(c.entries, e.key)
+	if c.order != nil && e.elem != nil {
+		c.order.Remove(e.elem)
+	}
+	c.totalBytes -= len(e.text)
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
+	}
 }
 
 func (c *scratchpadTextCache) get(agentID, entryID string) (string, bool) {
@@ -48,40 +65,54 @@ func (c *scratchpadTextCache) get(agentID, entryID string) (string, bool) {
 		return "", false
 	}
 	if !now.Before(e.expiresAt) {
-		delete(c.entries, key)
+		c.removeLocked(e)
 		return "", false
+	}
+	if c.order != nil && e.elem != nil {
+		c.order.MoveToBack(e.elem)
 	}
 	return e.text, true
 }
 
 func (c *scratchpadTextCache) set(agentID, entryID, text string) {
-	if len(text) > scratchpadTextCacheMaxBytes {
+	if len(text) > scratchpadTextCacheMaxBytes || len(text) > scratchpadTextCacheMaxTotalBytes {
 		return
 	}
 	now := scratchpadNow()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		c.entries = make(map[string]cachedScratchpadText)
+		c.entries = make(map[string]*cachedScratchpadText)
+		c.order = list.New()
 	}
-	if len(c.entries) >= scratchpadTextCacheMaxEntries {
-		for k, v := range c.entries {
-			if !now.Before(v.expiresAt) {
-				delete(c.entries, k)
+	key := agentID + "\x00" + entryID
+	if existing, ok := c.entries[key]; ok {
+		c.removeLocked(existing)
+	}
+	// Sweep expired entries before evicting live entries when approaching count or byte limits.
+	if len(c.entries) >= scratchpadTextCacheMaxEntries || c.totalBytes+len(text) > scratchpadTextCacheMaxTotalBytes {
+		for el := c.order.Front(); el != nil; {
+			next := el.Next()
+			ev := el.Value.(*cachedScratchpadText)
+			if !now.Before(ev.expiresAt) {
+				c.removeLocked(ev)
 			}
-		}
-		if len(c.entries) >= scratchpadTextCacheMaxEntries {
-			// Evict an entry to stay strictly bounded.
-			for k := range c.entries {
-				delete(c.entries, k)
-				break
-			}
+			el = next
 		}
 	}
-	c.entries[agentID+"\x00"+entryID] = cachedScratchpadText{
+	// Evict least-recently-used entries until both entry-count and aggregate byte budgets fit.
+	for (len(c.entries) >= scratchpadTextCacheMaxEntries || c.totalBytes+len(text) > scratchpadTextCacheMaxTotalBytes) && c.order.Len() > 0 {
+		oldest := c.order.Front().Value.(*cachedScratchpadText)
+		c.removeLocked(oldest)
+	}
+	entry := &cachedScratchpadText{
+		key:       key,
 		text:      text,
 		expiresAt: now.Add(scratchpadTextCacheTTL),
 	}
+	entry.elem = c.order.PushBack(entry)
+	c.entries[key] = entry
+	c.totalBytes += len(text)
 }
 
 // IsInlineImageMIME reports whether mimeType is in the strict allowlist of raster image
