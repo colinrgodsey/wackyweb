@@ -1,0 +1,22 @@
+# Example Ingress manifest with a placeholder hostname.
+# Adjust ingressClassName, TLS annotations, or replace with a tunnel route for your cluster.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: wackyweb
+  namespace: wackyweb
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+spec:
+  rules:
+    - host: chat.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: wackyweb
+                port:
+                  name: http

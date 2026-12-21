@@ -1,0 +1,8 @@
+=== Build Report ===
+target: linux/amd64
+go vet: clean
+go test -race: 42 passed, 0 failed
+embedded assets: index.html, style.css, app.js
+external URLs: 0
+binary size: 14.2 MiB
+result: PASS

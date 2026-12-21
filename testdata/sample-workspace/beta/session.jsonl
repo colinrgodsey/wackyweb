@@ -1,0 +1,2 @@
+{"role":"user","parts":[{"text":"Summarize the open documentation tasks."}]}
+{"role":"model","parts":[{"text":"Two documentation updates are ready:\n\n1. Add the sample workspace fixture path to the README.\n2. Document the headless screenshot capture flags."}]}

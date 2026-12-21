@@ -1,0 +1,5 @@
+Release checklist:
+1. Verify token file permissions are 0600.
+2. Confirm default listen address stays 127.0.0.1:8787.
+3. Run offline asset audit and race tests.
+4. Capture desktop and phone screenshots.

@@ -1,0 +1,13 @@
+# Persistent volume for wackyweb's writable data directory (e.g. future VAPID keys
+# and push subscriptions). For stateless deployments you may replace this with emptyDir.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: wackyweb-data
+  namespace: wackyweb
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 128Mi

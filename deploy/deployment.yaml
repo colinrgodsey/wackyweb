@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wackyweb
+  namespace: wackyweb
+  labels:
+    app.kubernetes.io/name: wackyweb
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: wackyweb
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: wackyweb
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: wackyweb
+          image: ghcr.io/colinrgodsey/wackyweb:main
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8787
+              protocol: TCP
+          env:
+            - name: WACKYWEB_LISTEN
+              value: ":8787"
+            - name: WACKYWEB_TOKEN_FILE
+              value: "/etc/wackyweb/secrets/login-token"
+            - name: WACKYWEB_REMOTE
+              value: "wss://bridge.example.com/v1/bridge"
+            - name: WACKYWEB_REMOTE_TOKEN_FILE
+              value: "/etc/wackyweb/secrets/remote-token"
+            - name: WACKYWEB_PUBLIC_ORIGIN
+              value: "https://chat.example.com"
+            - name: WACKYWEB_TRUSTED_PROXIES
+              value: "127.0.0.1,::1,10.0.0.0/8"
+            - name: WACKYWEB_DATA_DIR
+              value: "/var/lib/wackyweb"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: secrets
+              mountPath: /etc/wackyweb/secrets
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/wackyweb
+      volumes:
+        - name: secrets
+          secret:
+            secretName: wackyweb-tokens
+            defaultMode: 0400
+        - name: data
+          persistentVolumeClaim:
+            claimName: wackyweb-data
