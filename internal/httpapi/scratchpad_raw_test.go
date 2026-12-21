@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -32,7 +31,7 @@ func TestGetScratchpadRaw_AuthAndValidation(t *testing.T) {
 	defer srv.Close()
 
 	// Unauthenticated request must return 401 and never reach the backend.
-	unauthResp, err := http.Get(srv.URL + "/api/agents/alpha/scratchpad/doc1/raw")
+	unauthResp, err := http.Get(srv.URL + "/api/agents/alpha/scratchpads/doc1/raw")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,9 +46,9 @@ func TestGetScratchpadRaw_AuthAndValidation(t *testing.T) {
 	// Authenticated invalid IDs must return 400 and never reach the backend.
 	client := newTestClient(t, srv, "test-secret")
 	for _, path := range []string{
-		"/api/agents/alpha/scratchpad/bad..id/raw",
-		"/api/agents/alpha/scratchpad/-leadingdash/raw",
-		"/api/agents/bad..agent/scratchpad/doc1/raw",
+		"/api/agents/alpha/scratchpads/bad..id/raw",
+		"/api/agents/alpha/scratchpads/-leadingdash/raw",
+		"/api/agents/bad..agent/scratchpads/doc1/raw",
 	} {
 		resp, err := client.Get(srv.URL + path)
 		if err != nil {
@@ -124,70 +123,70 @@ func TestGetScratchpadRaw_HeadersInlineAllowlistAndSecurity(t *testing.T) {
 	}{
 		{
 			name:            "inline png",
-			path:            "/api/agents/alpha/scratchpad/imgpng/raw",
+			path:            "/api/agents/alpha/scratchpads/imgpng/raw",
 			wantContentType: "image/png",
 			wantDisposition: "",
 			wantBody:        pngBytes,
 		},
 		{
 			name:            "forced download png",
-			path:            "/api/agents/alpha/scratchpad/imgpng/raw?download=1",
+			path:            "/api/agents/alpha/scratchpads/imgpng/raw?download=1",
 			wantContentType: "application/octet-stream",
 			wantDisposition: `attachment; filename=imgpng.png`,
 			wantBody:        pngBytes,
 		},
 		{
 			name:            "inline jpeg strips params",
-			path:            "/api/agents/alpha/scratchpad/imgjpg/raw",
+			path:            "/api/agents/alpha/scratchpads/imgjpg/raw",
 			wantContentType: "image/jpeg",
 			wantDisposition: "",
 			wantBody:        jpegBytes,
 		},
 		{
 			name:            "inline gif",
-			path:            "/api/agents/alpha/scratchpad/imggif/raw",
+			path:            "/api/agents/alpha/scratchpads/imggif/raw",
 			wantContentType: "image/gif",
 			wantDisposition: "",
 			wantBody:        gifBytes,
 		},
 		{
 			name:            "inline webp",
-			path:            "/api/agents/alpha/scratchpad/imgwebp/raw",
+			path:            "/api/agents/alpha/scratchpads/imgwebp/raw",
 			wantContentType: "image/webp",
 			wantDisposition: "",
 			wantBody:        webpBytes,
 		},
 		{
 			name:            "svg never inline",
-			path:            "/api/agents/alpha/scratchpad/vecsvg/raw",
+			path:            "/api/agents/alpha/scratchpads/vecsvg/raw",
 			wantContentType: "application/octet-stream",
 			wantDisposition: `attachment; filename=vecsvg.svg`,
 			wantBody:        svgBytes,
 		},
 		{
 			name:            "mislabeled svg claiming png refused inline",
-			path:            "/api/agents/alpha/scratchpad/spoof/raw",
+			path:            "/api/agents/alpha/scratchpads/spoof/raw",
 			wantContentType: "application/octet-stream",
 			wantDisposition: `attachment; filename=spoof.png`,
 			wantBody:        svgBytes,
 		},
 		{
 			name:            "pdf served as attachment",
-			path:            "/api/agents/alpha/scratchpad/docpdf/raw",
+			path:            "/api/agents/alpha/scratchpads/docpdf/raw",
 			wantContentType: "application/octet-stream",
 			wantDisposition: `attachment; filename=docpdf.pdf`,
 			wantBody:        pdfBytes,
 		},
 		{
 			name:            "html forced to octet-stream attachment",
-			path:            "/api/agents/alpha/scratchpad/dochtml/raw",
+			path:            "/api/agents/alpha/scratchpads/dochtml/raw",
 			wantContentType: "application/octet-stream",
 			wantDisposition: `attachment; filename=dochtml.bin`,
 			wantBody:        htmlBytes,
 		},
 		{
 			name:            "generic binary attachment",
-			path:            "/api/agents/alpha/scratchpad/rawbin/raw",
+			path:            "/api/agents/alpha/scratchpads/rawbin/raw",
 			wantContentType: "application/octet-stream",
 			wantDisposition: `attachment; filename=rawbin.bin`,
 			wantBody:        binBytes,
@@ -217,8 +216,8 @@ func TestGetScratchpadRaw_HeadersInlineAllowlistAndSecurity(t *testing.T) {
 			if got := resp.Header.Get("Content-Disposition"); got != tc.wantDisposition {
 				t.Errorf("Content-Disposition = %q, want %q", got, tc.wantDisposition)
 			}
-			if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "img-src 'self' data:") {
-				t.Errorf("unexpected CSP header: %q", csp)
+			if csp := resp.Header.Get("Content-Security-Policy"); csp != "default-src 'none'; sandbox" {
+				t.Errorf("Content-Security-Policy = %q, want %q", csp, "default-src 'none'; sandbox")
 			}
 			body, err := io.ReadAll(resp.Body)
 			if err != nil {
@@ -259,7 +258,7 @@ func TestGetScratchpadRaw_ErrorMapping(t *testing.T) {
 		{"boom", http.StatusBadGateway},
 	}
 	for _, tc := range cases {
-		resp, err := client.Get(srv.URL + "/api/agents/alpha/scratchpad/" + tc.id + "/raw")
+		resp, err := client.Get(srv.URL + "/api/agents/alpha/scratchpads/" + tc.id + "/raw")
 		if err != nil {
 			t.Fatalf("GET %s: %v", tc.id, err)
 		}

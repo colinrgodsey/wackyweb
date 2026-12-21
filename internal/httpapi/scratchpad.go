@@ -443,6 +443,7 @@ func (s *Server) handleGetScratchpadRaw(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	if allowInline && !forceDownload {

@@ -1078,7 +1078,7 @@ function scratchpadRawURL(agentId, entryId, download = false) {
   return (
     "/api/agents/" +
     encodeURIComponent(agentId) +
-    "/scratchpad/" +
+    "/scratchpads/" +
     encodeURIComponent(entryId) +
     "/raw" +
     (download ? "?download=1" : "")
