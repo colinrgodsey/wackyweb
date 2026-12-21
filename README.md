@@ -18,7 +18,8 @@ A small, self-contained web UI for talking to [wackypub](https://github.com/coli
 - **Zero frameworks, 100% offline UI:** embedded HTML, CSS, and vanilla JS with strict `Content-Security-Policy` (`default-src 'self'`).
 - **Dark three-pane layout:** collapsible agent sidebar with client-side pinning, message transcript with folded tool runs (`Used N tools`), image upload (`AddMedia`, 10 MiB cap), and a read-only Scratchpad drawer.
 - **Local or remote backend:** works against a local workspace (`--ws`) or a remote `wackypub tcp-serve` (`--remote` + `--remote-token-file`).
-- **Container & Kubernetes ready:** static distroless non-root image, read-only root filesystem friendly, unauthenticated `/healthz`, trusted-proxy & Origin/CSRF support.
+- **Installable PWA & Web Push (HTTPS / secure contexts):** dynamic `/manifest.webmanifest`, generated generic icons, shell-only Service Worker (`/sw.js` — never caches `/api/*`, `/login`, `/logout`, or `/healthz`), and Go-stdlib RFC 8291 (`aes128gcm`) + RFC 8292 (VAPID) Web Push watching completed agent turns via `SubscribeSession` with same-device turn suppression.
+- **Container & Kubernetes ready:** static distroless non-root image, read-only root filesystem friendly, unauthenticated `/healthz`, trusted-proxy & Origin/CSRF support, live token-rotation revocation, and 25s SSE keepalive heartbeats.
 
 ## Quick start (local workspace)
 
@@ -78,7 +79,9 @@ Settings can be provided via CLI flags, a JSON config file (`--config` or `WACKY
 | `wackypub_bin` | `--wackypub-bin` | `WACKYWEB_WACKYPUB_BIN` | `wackypub` | Path or name of the `wackypub` binary. |
 | `public_origin` | `--public-origin` | `WACKYWEB_PUBLIC_ORIGIN` | *(none)* | External `https://` origin when behind a reverse proxy or tunnel. |
 | `trusted_proxies` | *(config/env)* | `WACKYWEB_TRUSTED_PROXIES` | *(none)* | Comma-separated proxy IPs/CIDRs trusted for `X-Forwarded-Proto`, `CF-Connecting-IP`, and `X-Forwarded-For`. |
-| `data_dir` | `--data-dir` | `WACKYWEB_DATA_DIR` | *(none)* | Writable directory for persisted state (e.g. volume mount in containers). |
+| `data_dir` | `--data-dir` | `WACKYWEB_DATA_DIR` | *(none)* | Writable directory for VAPID keys (`vapid.json`) and push subscriptions (`subscriptions.json`), e.g. a mounted PVC in containers. |
+| `app_name` | `--app-name` | `WACKYWEB_APP_NAME` | `wackyweb` | Application name and short name in `/manifest.webmanifest`. |
+| `vapid_subject` | `--vapid-subject` | `WACKYWEB_VAPID_SUBJECT` | *(none)* | RFC 8292 VAPID subject (`mailto:` or `https://`) enabling Web Push (requires `data_dir`). |
 | `external_links` | *(config)* | *(none)* | `[]` | Optional `[{"label","url"}]` shortcuts shown in the sidebar after login. |
 
 ## Running in a container / Kubernetes
@@ -106,10 +109,16 @@ Example Kubernetes manifests (Secret template, PVC, non-root read-only Deploymen
 |---|---|---|
 | `GET /healthz` | None | Liveness/readiness probe (`200 ok`, reveals nothing). |
 | `GET /` | None | Embedded static shell (HTML, CSS, vanilla JS). |
-| `POST /login` | None | Constant-time token check, per-IP exponential rate limit, sets `HttpOnly` + `SameSite=Strict` (`Secure` on HTTPS) cookie. |
+| `GET /manifest.webmanifest` | None | Dynamic PWA manifest (`app_name`, `display: standalone`, embedded icons). |
+| `GET /sw.js` | None | Embedded service worker (shell-only cache + push/notificationclick; registered only on secure contexts). |
+| `POST /login` | None | Constant-time token check, per-IP + global rate limit, sets `HttpOnly` + `SameSite=Strict` (`Secure` on HTTPS) cookie. |
 | `POST /logout` | None | Revokes session and clears cookie. |
 | `GET /api/agents` | Session | `ListAgents` + bounded parallel `InspectAgent`. |
 | `GET /api/links` | Session | Configured `external_links`. |
+| `GET /api/push/config` | Session | Push enablement status and public VAPID key (never private key). |
+| `POST /api/push/subscribe` | Session | Registers a device's Web Push subscription (`p256dh`, `auth`, label). |
+| `DELETE /api/push/subscribe` | Session | Removes a device's Web Push subscription by endpoint. |
+| `POST /api/push/test` | Session | Sends an RFC 8291 encrypted test notification to the subscribed device. |
 | `GET /api/agents/{id}/history[?after_seq=N]` | Session | `ReadSession` with optional incremental cursor. |
 | `POST /api/agents/{id}/turns` | Session | `AddAndGenerateTurnStream` over SSE (`X-Accel-Buffering: no`). |
 | `POST /api/agents/{id}/cancel` | Session | `CancelTurn` (`204` cancelled, `409` idle). |

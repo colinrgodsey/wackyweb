@@ -235,8 +235,11 @@ def capture_view(
     agent: str | None,
     pins: list[str],
     open_scratchpad: bool,
+    open_sidebar_phone: bool,
+    standalone: bool,
+    check_pwa: bool,
     user_data_dir: Path,
-) -> list[str]:
+) -> tuple[list[str], dict[str, Any]]:
     user_data_dir.mkdir(parents=True, exist_ok=True)
     chrome_cmd = [
         chrome_bin,
@@ -278,6 +281,11 @@ def capture_view(
                 "mobile": mobile,
             },
         )
+        if standalone:
+            cdp.call(
+                "Emulation.setEmulatedMedia",
+                {"features": [{"name": "display-mode", "value": "standalone"}]},
+            )
 
         cdp.call("Page.navigate", {"url": url})
         wait_js(
@@ -358,6 +366,53 @@ def capture_view(
                 timeout=15.0,
             )
 
+        if open_sidebar_phone and mobile:
+            cdp.eval_js(
+                """(() => {
+                    const btn = document.getElementById('toggle-sidebar');
+                    if (btn) btn.click();
+                    return true;
+                })()"""
+            )
+            time.sleep(0.25)
+
+        pwa_info: dict[str, Any] = {}
+        if check_pwa:
+            wait_js(
+                cdp,
+                "navigator.serviceWorker && navigator.serviceWorker.getRegistration().then(r => !!(r && r.active))",
+                timeout=15.0,
+            )
+            pwa_info = cdp.eval_js(
+                """(async () => {
+                    const reg = await navigator.serviceWorker.getRegistration();
+                    const manifest = await fetch('/manifest.webmanifest').then(r => r.json());
+                    const keys = await caches.keys();
+                    let cachedUrls = [];
+                    for (const k of keys) {
+                        const c = await caches.open(k);
+                        const reqs = await c.keys();
+                        cachedUrls.push(...reqs.map(r => new URL(r.url).pathname));
+                    }
+                    const pcfg = await fetch('/api/push/config', { credentials: 'same-origin' }).then(r => r.json());
+                    return {
+                        secureContext: window.isSecureContext,
+                        standalone: window.matchMedia('(display-mode: standalone)').matches,
+                        swActive: !!(reg && reg.active),
+                        swScope: reg ? reg.scope : '',
+                        manifestName: manifest.name,
+                        manifestDisplay: manifest.display,
+                        manifestIcons: (manifest.icons || []).length,
+                        cacheNames: keys,
+                        cachedPaths: cachedUrls.sort(),
+                        cachedApiCount: cachedUrls.filter(p => p.startsWith('/api/') || p === '/login').length,
+                        pushEnabled: !!pcfg.enabled,
+                        notifyToggleDisabled: document.getElementById('notify-toggle').disabled,
+                        notifyHint: document.getElementById('notify-hint').textContent,
+                    };
+                })()"""
+            )
+
         time.sleep(0.4)
 
         shot = cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True})
@@ -380,7 +435,7 @@ def capture_view(
                     errors.append(f"Log error ({entry.get('source')}): {txt} [{entry_url}]")
             elif m == "Runtime.consoleAPICalled" and p.get("type") == "error":
                 errors.append(f"Console error: {p.get('args')}")
-        return errors
+        return errors, pwa_info
     finally:
         if cdp is not None:
             cdp.close()
@@ -406,6 +461,10 @@ def main() -> int:
     parser.add_argument("--agent", default=None, help="Agent ID to open before capturing")
     parser.add_argument("--pin", default="", help="Comma-separated agent IDs to pre-pin in localStorage")
     parser.add_argument("--open-scratchpad", action="store_true", help="Open the right Scratchpad panel on desktop")
+    parser.add_argument("--open-sidebar-phone", action="store_true", help="Open the left sidebar drawer on phone")
+    parser.add_argument("--standalone", action="store_true", help="Emulate display-mode: standalone (PWA mode)")
+    parser.add_argument("--check-pwa", action="store_true", help="Verify service worker, manifest, shell cache, and push config")
+    parser.add_argument("--vapid-subject", default=None, help="VAPID subject URI (mailto: or https://) to enable Web Push during capture")
     parser.add_argument("--desktop-only", action="store_true", help="Capture only the desktop view (1440x900)")
     parser.add_argument("--phone-only", action="store_true", help="Capture only the phone view (390x844 @2x)")
     parser.add_argument("--chrome", default=None, help="Path to Chrome/Chromium binary")
@@ -456,6 +515,11 @@ def main() -> int:
             "workspace": str(effective_ws),
             "wackypub_bin": args.wackypub_bin,
         }
+        vapid_sub = args.vapid_subject
+        if vapid_sub is None and ws_path == (repo_root / "testdata" / "sample-workspace").resolve():
+            vapid_sub = "mailto:ops@example.test"
+        if vapid_sub:
+            cfg["vapid_subject"] = vapid_sub
         if ext_links:
             cfg["external_links"] = ext_links
         cfg_file = tmp_root / "config.json"
@@ -481,7 +545,7 @@ def main() -> int:
         all_errors: list[str] = []
         if not args.phone_only:
             out_desktop = out_dir / f"{args.prefix}-desktop.png"
-            errs = capture_view(
+            errs, pwa_info = capture_view(
                 chrome_bin,
                 base_url,
                 token,
@@ -493,14 +557,19 @@ def main() -> int:
                 agent=args.agent,
                 pins=pins,
                 open_scratchpad=args.open_scratchpad,
+                open_sidebar_phone=False,
+                standalone=args.standalone,
+                check_pwa=args.check_pwa,
                 user_data_dir=tmp_root / "chrome-desktop",
             )
             all_errors.extend(f"[desktop] {e}" for e in errs)
             print(f"wrote {out_desktop} ({out_desktop.stat().st_size} bytes)")
+            if pwa_info:
+                print("PWA check [desktop]:", json.dumps(pwa_info))
 
         if not args.desktop_only:
             out_phone = out_dir / f"{args.prefix}-phone.png"
-            errs = capture_view(
+            errs, pwa_info = capture_view(
                 chrome_bin,
                 base_url,
                 token,
@@ -512,10 +581,15 @@ def main() -> int:
                 agent=args.agent,
                 pins=pins,
                 open_scratchpad=False,
+                open_sidebar_phone=args.open_sidebar_phone,
+                standalone=args.standalone,
+                check_pwa=args.check_pwa,
                 user_data_dir=tmp_root / "chrome-phone",
             )
             all_errors.extend(f"[phone] {e}" for e in errs)
             print(f"wrote {out_phone} ({out_phone.stat().st_size} bytes)")
+            if pwa_info:
+                print("PWA check [phone]:", json.dumps(pwa_info))
 
         if all_errors:
             for e in all_errors:

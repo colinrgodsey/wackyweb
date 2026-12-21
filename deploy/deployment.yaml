@@ -46,6 +46,10 @@ spec:
               value: "127.0.0.1,::1,10.0.0.0/8"
             - name: WACKYWEB_DATA_DIR
               value: "/var/lib/wackyweb"
+            - name: WACKYWEB_APP_NAME
+              value: "wackyweb"
+            - name: WACKYWEB_VAPID_SUBJECT
+              value: "mailto:ops@example.com"
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532

@@ -1,8 +1,8 @@
-// Command wackyweb is a self-contained web UI for talking to wackypub agents.
-// It is a gRPC AgentService client of a wackypub child process — either a local
-// `wackypub stdio-serve` in a workspace directory or a remote `wackypub tcp-bridge`
-// targeting a host:port, wss://.../v1/bridge, or https://.../v1/rpc endpoint.
-// It never embeds wackypub's SDK. See README.md for setup.
+// Command wackyweb is a self-contained web UI and installable PWA for talking to
+// wackypub agents. It is a gRPC AgentService client of a wackypub child process — either
+// a local `wackypub stdio-serve` in a workspace directory or a remote `wackypub
+// tcp-bridge` targeting a host:port, wss://.../v1/bridge, or https://.../v1/rpc
+// endpoint. It never embeds wackypub's SDK. See README.md for setup.
 package main
 
 import (
@@ -13,12 +13,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/colinrgodsey/wackyweb/internal/auth"
 	"github.com/colinrgodsey/wackyweb/internal/config"
 	"github.com/colinrgodsey/wackyweb/internal/httpapi"
+	"github.com/colinrgodsey/wackyweb/internal/push"
 	"github.com/colinrgodsey/wackyweb/internal/wackyclient"
 )
 
@@ -46,13 +48,15 @@ func run() error {
 		tokenFile      string
 		publicOrigin   string
 		dataDir        string
+		appName        string
+		vapidSubject   string
 		healthcheckURL string
 	)
 	flag.StringVar(&configPath, "config", "", "optional JSON config file (or set WACKYWEB_CONFIG; CLI flags override config and env)")
 	flag.StringVar(&wackypubBin, "wackypub-bin", wackyclient.DefaultWackypubBin, "path to the wackypub binary spawned to serve or bridge the agent protocol")
 	flag.StringVar(&wsFlag, "ws", ".", "local wackypub workspace directory (mutually exclusive with --remote)")
 	flag.StringVar(&remoteAddr, "remote", "", "remote wackypub tcp-serve address (host:port, wss://host/v1/bridge, or https://host/v1/rpc)")
-	flag.StringVar(&remoteTokFile, "remote-token-file", "", "file holding the bearer token for --remote (must not be accessible by other users)")
+	flag.StringVar(&remoteTokFile, "remote-token-file", "", "file holding the bearer token for --remote (must not be world-accessible)")
 	flag.BoolVar(&remoteTLS, "remote-tls", false, "enable TLS for a host:port --remote using system root CAs")
 	flag.StringVar(&remoteTLSCA, "remote-tls-ca", "", "PEM CA file for verifying a host:port --remote")
 	flag.StringVar(&remoteTLSPin, "remote-tls-fingerprint", "", "SHA-256 certificate fingerprint for a host:port --remote")
@@ -60,9 +64,11 @@ func run() error {
 	flag.StringVar(&remoteTLSKey, "remote-tls-key", "", "PEM client key for --remote-tls-cert")
 	flag.StringVar(&listenAddr, "listen", config.DefaultListenAddr, "address to serve HTTP on (loopback by default)")
 	flag.BoolVar(&lanBind, "lan", false, "bind to all interfaces ("+config.DefaultLANListenAddr+") instead of loopback")
-	flag.StringVar(&tokenFile, "token-file", "", "file holding the UI login token (required; refused if accessible by other users)")
+	flag.StringVar(&tokenFile, "token-file", "", "file holding the UI login token (required; >= 32 chars, refused if world-accessible)")
 	flag.StringVar(&publicOrigin, "public-origin", "", "optional external https:// origin when served behind a reverse proxy or tunnel")
-	flag.StringVar(&dataDir, "data-dir", "", "optional writable data directory for persisted state (e.g. volume mount in containers)")
+	flag.StringVar(&dataDir, "data-dir", "", "writable data directory for VAPID keys and push subscriptions (mounted volume in containers)")
+	flag.StringVar(&appName, "app-name", "", "application name shown in manifest.webmanifest (default \"wackyweb\")")
+	flag.StringVar(&vapidSubject, "vapid-subject", "", "RFC 8292 VAPID subject URI (mailto: or https://) to enable Web Push")
 	flag.StringVar(&healthcheckURL, "healthcheck", "", "probe a running wackyweb /healthz URL and exit 0 if healthy (for distroless container HEALTHCHECK)")
 	flag.Parse()
 
@@ -124,6 +130,12 @@ func run() error {
 	if !seen["data-dir"] && cfg.DataDir != "" {
 		dataDir = cfg.DataDir
 	}
+	if !seen["app-name"] && cfg.AppName != "" {
+		appName = cfg.AppName
+	}
+	if !seen["vapid-subject"] && cfg.VAPIDSubject != "" {
+		vapidSubject = cfg.VAPIDSubject
+	}
 
 	wsExplicit := seen["ws"]
 	if !wsExplicit && cfg.Workspace != "" {
@@ -138,6 +150,11 @@ func run() error {
 		}
 		publicOrigin = norm
 	}
+	if vapidSubject != "" {
+		if err := config.ValidateVAPIDSubject(vapidSubject); err != nil {
+			return fmt.Errorf("vapid-subject: %w", err)
+		}
+	}
 
 	effectiveListen, isLAN, err := config.ResolveListen(cfg, listenAddr, seen["listen"], lanBind, seen["lan"])
 	if err != nil {
@@ -147,11 +164,17 @@ func run() error {
 	if tokenFile == "" {
 		return fmt.Errorf("--token-file (or WACKYWEB_TOKEN_FILE / config token_file) is required: wackyweb never serves without a configured login token")
 	}
-	token, err := auth.LoadToken(tokenFile)
+	tokenStore, err := auth.NewFileTokenStore(tokenFile, nil)
 	if err != nil {
 		return err
 	}
 
+	if dataDir == "" && configPath != "" && vapidSubject != "" {
+		dataDir = filepath.Dir(configPath)
+	}
+	if vapidSubject != "" && dataDir == "" {
+		return fmt.Errorf("--data-dir (or WACKYWEB_DATA_DIR / config data_dir) is required when vapid_subject is set so VAPID keys and subscriptions persist on a writable volume")
+	}
 	if dataDir != "" {
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
 			return fmt.Errorf("prepare data-dir %s: %w", dataDir, err)
@@ -206,17 +229,59 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	// SIGHUP reloads the login token file and revokes all active sessions if changed.
+	sighup := make(chan os.Signal, 1)
+	signal.Notify(sighup, syscall.SIGHUP)
+	defer signal.Stop(sighup)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sighup:
+				rotated, err := tokenStore.Reload()
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "wackyweb: token reload failed: %v\n", err)
+				} else if rotated {
+					fmt.Fprintln(os.Stderr, "wackyweb: login token rotated; all active sessions revoked")
+				}
+			}
+		}
+	}()
+
 	server, err := wackyclient.SpawnTarget(ctx, wackypubBin, target)
 	if err != nil {
 		return fmt.Errorf("spawn wackypub client: %w", err)
 	}
 	defer server.Close()
 
+	var (
+		pushSender  *push.Sender
+		pushWatcher *push.Watcher
+	)
+	if vapidSubject != "" {
+		vapidKeys, err := push.LoadOrGenerateVAPID(dataDir)
+		if err != nil {
+			return fmt.Errorf("init VAPID keys: %w", err)
+		}
+		subStore, err := push.OpenStore(dataDir)
+		if err != nil {
+			return fmt.Errorf("open push subscriptions: %w", err)
+		}
+		pushSender = push.NewSender(vapidKeys, subStore, vapidSubject)
+		pushWatcher = push.NewWatcher(server, wsDir, pushSender)
+		pushWatcher.Start(ctx)
+		defer pushWatcher.Wait()
+	}
+
 	gateway := httpapi.NewWithOptions(server, wsDir, httpapi.Options{
-		Token:          token,
+		TokenStore:     tokenStore,
 		ExternalLinks:  cfg.ExternalLinks,
+		AppName:        appName,
 		PublicOrigin:   publicOrigin,
 		TrustedProxies: trustedProxies,
+		PushSender:     pushSender,
+		PushWatcher:    pushWatcher,
 	})
 
 	lis, err := net.Listen("tcp", effectiveListen)
@@ -227,7 +292,11 @@ func run() error {
 	if isLAN {
 		scope = "network, token auth enabled"
 	}
-	fmt.Fprintf(os.Stderr, "wackyweb: listening on %s (%s; %s)\n", lis.Addr(), scope, targetDesc)
+	pushNote := "push disabled (set vapid_subject to enable)"
+	if pushSender != nil {
+		pushNote = fmt.Sprintf("push enabled (%d subscriptions)", pushSender.Store.Count())
+	}
+	fmt.Fprintf(os.Stderr, "wackyweb: listening on %s (%s; %s; %s)\n", lis.Addr(), scope, pushNote, targetDesc)
 
 	httpServer := &http.Server{
 		Handler:           gateway,

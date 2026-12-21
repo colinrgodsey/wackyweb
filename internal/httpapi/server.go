@@ -1,7 +1,8 @@
-// Package httpapi is wackyweb's own HTTP surface: static assets, /healthz, login/logout,
-// and one route per AgentService RPC the UI uses. It is not a generic RPC proxy - there
-// is no route that forwards an arbitrary method name, only a fixed, enumerable set of
-// handlers that each call exactly one thing on wackyclient.AgentClient.
+// Package httpapi is wackyweb's own HTTP surface: static assets, manifest, /healthz,
+// login/logout, push subscription routes, and one route per AgentService RPC the UI
+// uses. It is not a generic RPC proxy - there is no route that forwards an arbitrary
+// method name, only a fixed, enumerable set of handlers that each call exactly one thing
+// on wackyclient.AgentClient.
 package httpapi
 
 import (
@@ -12,20 +13,27 @@ import (
 
 	"github.com/colinrgodsey/wackyweb/internal/auth"
 	"github.com/colinrgodsey/wackyweb/internal/config"
+	"github.com/colinrgodsey/wackyweb/internal/push"
 	"github.com/colinrgodsey/wackyweb/internal/wackyclient"
 	"github.com/colinrgodsey/wackyweb/internal/webassets"
 )
 
 // contentSecurityPolicy enforces offline-only runtime behavior in the browser: scripts,
-// styles, fonts, and fetch/XHR connections may talk only to this origin.
-const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+// styles, fonts, manifest, service worker, and fetch/XHR connections may talk only to
+// this origin.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
-// Options configures optional gateway settings for reverse-proxy and container deployments.
+// Options configures optional gateway settings for reverse-proxy, container, PWA, and
+// Web Push deployments.
 type Options struct {
 	Token          string
+	TokenStore     *auth.TokenStore
 	ExternalLinks  []config.ExternalLink
+	AppName        string
 	PublicOrigin   string
 	TrustedProxies []netip.Prefix
+	PushSender     *push.Sender
+	PushWatcher    *push.Watcher
 	LogWriter      io.Writer
 }
 
@@ -33,10 +41,13 @@ type Options struct {
 type Server struct {
 	agents         wackyclient.AgentClient
 	wsDir          string
-	token          string
+	tokens         *auth.TokenStore
 	links          []config.ExternalLink
+	appName        string
 	publicOrigin   string
 	trustedProxies []netip.Prefix
+	pushSender     *push.Sender
+	pushWatcher    *push.Watcher
 	logWriter      io.Writer
 	sessions       *auth.Sessions
 	limiter        *auth.LoginLimiter
@@ -53,25 +64,41 @@ func New(agents wackyclient.AgentClient, wsDir, token string, links ...config.Ex
 	})
 }
 
-// NewWithOptions builds the gateway with optional trusted-proxy and public-origin settings.
+// NewWithOptions builds the gateway with optional proxy, token-rotation, PWA, and push settings.
 func NewWithOptions(agents wackyclient.AgentClient, wsDir string, opts Options) *Server {
 	clonedLinks := make([]config.ExternalLink, len(opts.ExternalLinks))
 	copy(clonedLinks, opts.ExternalLinks)
 	clonedProxies := make([]netip.Prefix, len(opts.TrustedProxies))
 	copy(clonedProxies, opts.TrustedProxies)
+
+	sessions := auth.NewSessions()
+	tokStore := opts.TokenStore
+	if tokStore == nil {
+		tokStore = auth.NewStaticTokenStore(opts.Token)
+	}
+	tokStore.SetOnRotate(sessions.RevokeAll)
+
 	logW := opts.LogWriter
 	if logW == nil {
 		logW = os.Stderr
 	}
+	appName := opts.AppName
+	if appName == "" {
+		appName = config.DefaultAppName
+	}
+
 	s := &Server{
 		agents:         agents,
 		wsDir:          wsDir,
-		token:          opts.Token,
+		tokens:         tokStore,
 		links:          clonedLinks,
+		appName:        appName,
 		publicOrigin:   opts.PublicOrigin,
 		trustedProxies: clonedProxies,
+		pushSender:     opts.PushSender,
+		pushWatcher:    opts.PushWatcher,
 		logWriter:      logW,
-		sessions:       auth.NewSessions(),
+		sessions:       sessions,
 		limiter:        auth.NewLoginLimiter(),
 	}
 	s.mux = http.NewServeMux()
@@ -99,8 +126,10 @@ func (s *Server) routes() {
 	// Liveness probe for containers/orchestrators: no auth required, reveals nothing.
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 
-	// Static assets (including index.html at "/") carry no secrets, so they are served
-	// without a session - the login gate is in front of /api/*, not the page shell.
+	// Static assets (including index.html at "/", sw.js, icons, and manifest.webmanifest)
+	// carry no secrets, so they are served without a session - the login gate is in front
+	// of /api/*, not the page shell.
+	s.mux.HandleFunc("GET /manifest.webmanifest", s.handleManifest)
 	s.mux.Handle("/", webassets.Handler())
 
 	s.mux.HandleFunc("POST /login", s.handleLogin)
@@ -115,6 +144,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/agents/{id}/scratchpads/{entry}", s.requireSession(s.handleGetScratchpad))
 	s.mux.HandleFunc("GET /api/agents/{id}/scratchpads/{entry}/search", s.requireSession(s.handleSearchScratchpad))
 	s.mux.HandleFunc("POST /api/agents/{id}/media", s.requireSession(s.handleAddMedia))
+
+	s.mux.HandleFunc("GET /api/push/config", s.requireSession(s.handlePushConfig))
+	s.mux.HandleFunc("POST /api/push/subscribe", s.requireSession(s.handlePushSubscribe))
+	s.mux.HandleFunc("DELETE /api/push/subscribe", s.requireSession(s.handlePushUnsubscribe))
+	s.mux.HandleFunc("POST /api/push/test", s.requireSession(s.handlePushTest))
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -127,6 +161,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 // requireSession rejects a request with no valid session cookie before next runs.
 func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		s.tokens.CheckRotation()
 		c, err := r.Cookie(auth.SessionCookieName)
 		if err != nil || !s.sessions.Valid(c.Value) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)

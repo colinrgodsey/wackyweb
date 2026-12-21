@@ -68,6 +68,13 @@ func (s *Sessions) Delete(id string) {
 	delete(s.byID, id)
 }
 
+// RevokeAll invalidates every active session (for example when the login token is rotated).
+func (s *Sessions) RevokeAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.byID)
+}
+
 // reapLocked drops expired sessions. Called with mu held, opportunistically on Create,
 // so the map doesn't grow unbounded without a separate background goroutine.
 func (s *Sessions) reapLocked() {

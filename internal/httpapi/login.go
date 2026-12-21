@@ -38,7 +38,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !auth.Equal(body.Token, s.token) {
+	if !s.tokens.Equal(body.Token) {
 		failures := s.limiter.Fail(addr)
 		fmt.Fprintf(s.logWriter, "wackyweb: failed login attempt from %s (failures=%d)\n", addr, failures)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
