@@ -15,12 +15,13 @@ import (
 // Part is one structured display item extracted from a SessionTurn so the UI can render
 // agent prose separately from collapsed thinking and tool-call disclosures.
 type Part struct {
-	Type     string `json:"type"` // "text" | "thinking" | "tool_call" | "tool_result" | "attachment"
-	ID       string `json:"id,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Name     string `json:"name,omitempty"`
-	Detail   string `json:"detail,omitempty"`
-	MimeType string `json:"mimeType,omitempty"`
+	Type     string            `json:"type"` // "text" | "thinking" | "tool_call" | "tool_result" | "attachment"
+	ID       string            `json:"id,omitempty"`
+	Text     string            `json:"text,omitempty"`
+	Segments []SentinelSegment `json:"segments,omitempty"`
+	Name     string            `json:"name,omitempty"`
+	Detail   string            `json:"detail,omitempty"`
+	MimeType string            `json:"mimeType,omitempty"`
 }
 
 // genaiPart is the subset of google.golang.org/genai's Part JSON shape this package
@@ -66,7 +67,7 @@ func Parts(t *agentv1.SessionTurn) []Part {
 						out = append(out, Part{Type: "thinking", Text: p.Text})
 					}
 				case p.Text != "":
-					out = append(out, Part{Type: "text", Text: p.Text})
+					out = append(out, Part{Type: "text", Text: p.Text, Segments: ParseSentinels(p.Text)})
 				case p.FunctionCall != nil:
 					out = append(out, Part{
 						Type:   "tool_call",
@@ -97,7 +98,7 @@ func Parts(t *agentv1.SessionTurn) []Part {
 	for _, p := range t.GetParts() {
 		switch {
 		case p.GetText() != "":
-			out = append(out, Part{Type: "text", Text: p.GetText()})
+			out = append(out, Part{Type: "text", Text: p.GetText(), Segments: ParseSentinels(p.GetText())})
 		case len(p.GetInlineData()) > 0 || p.GetMimeType() != "":
 			out = append(out, Part{Type: "attachment", MimeType: p.GetMimeType()})
 		}
