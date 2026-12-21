@@ -83,6 +83,10 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
+function safeLocalUrl(u) {
+  return typeof u === "string" && u.startsWith("/") && !u.startsWith("//") && !u.startsWith("/\\") ? u : "/";
+}
+
 self.addEventListener("push", (event) => {
   let data = {};
   if (event.data) {
@@ -96,7 +100,7 @@ self.addEventListener("push", (event) => {
   const body = typeof data.body === "string" ? data.body : "";
   const agentId = typeof data.agentId === "string" ? data.agentId : "";
   const tag = typeof data.tag === "string" && data.tag ? data.tag : agentId ? "agent-" + agentId : "wacky-web";
-  const targetUrl = typeof data.url === "string" && data.url.startsWith("/") ? data.url : "/";
+  const targetUrl = safeLocalUrl(data.url);
 
   event.waitUntil(
     self.registration.showNotification(title, {
@@ -114,7 +118,7 @@ self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const payload = (event.notification && event.notification.data) || {};
   const agentId = typeof payload.agentId === "string" ? payload.agentId : "";
-  const targetUrl = typeof payload.url === "string" && payload.url.startsWith("/") ? payload.url : "/";
+  const targetUrl = safeLocalUrl(payload.url);
 
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {

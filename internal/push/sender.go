@@ -38,19 +38,27 @@ type Sender struct {
 	Now     func() time.Time
 }
 
-// NewSender builds a push Sender with a bounded, non-redirecting HTTP client.
+// SenderOptions configures optional Web Push sender behavior.
+type SenderOptions struct {
+	// AllowPrivateEndpoints disables the dial-time private/loopback IP guard.
+	// Intended for local testing only; must remain false in production.
+	AllowPrivateEndpoints bool
+}
+
+// NewSender builds a push Sender with a bounded, non-redirecting, proxy-ignoring HTTP
+// client that refuses private/loopback/internal addresses at dial time.
 func NewSender(vapid *VAPIDKeys, store *Store, subject string) *Sender {
+	return NewSenderWithOptions(vapid, store, subject, SenderOptions{})
+}
+
+// NewSenderWithOptions builds a push Sender with explicit options.
+func NewSenderWithOptions(vapid *VAPIDKeys, store *Store, subject string, opts SenderOptions) *Sender {
 	return &Sender{
 		VAPID:   vapid,
 		Store:   store,
 		Subject: subject,
-		Client: &http.Client{
-			Timeout: 10 * time.Second,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		Now: time.Now,
+		Client:  NewHTTPClient(opts.AllowPrivateEndpoints),
+		Now:     time.Now,
 	}
 }
 
@@ -162,7 +170,11 @@ func (s *Sender) sendOne(ctx context.Context, sub Subscription, payload []byte, 
 	req.Header.Set("TTL", "60")
 	req.Header.Set("Urgency", "normal")
 
-	resp, err := s.Client.Do(req)
+	client := s.Client
+	if client == nil {
+		client = NewHTTPClient(false)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("push request failed: %w", err)
 	}

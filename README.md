@@ -82,6 +82,7 @@ Settings can be provided via CLI flags, a JSON config file (`--config` or `WACKY
 | `data_dir` | `--data-dir` | `WACKYWEB_DATA_DIR` | *(none)* | Writable directory for VAPID keys (`vapid.json`) and push subscriptions (`subscriptions.json`), e.g. a mounted PVC in containers. |
 | `app_name` | `--app-name` | `WACKYWEB_APP_NAME` | `wackyweb` | Application name and short name in `/manifest.webmanifest`. |
 | `vapid_subject` | `--vapid-subject` | `WACKYWEB_VAPID_SUBJECT` | *(none)* | RFC 8292 VAPID subject (`mailto:` or `https://`) enabling Web Push (requires `data_dir`). |
+| `push_allow_private_endpoints` | `--push-allow-private-endpoints` | `WACKYWEB_PUSH_ALLOW_PRIVATE_ENDPOINTS` | `false` | Allow Web Push delivery to loopback/private/internal IPs (local testing only; unsafe in production). |
 | `external_links` | *(config)* | *(none)* | `[]` | Optional `[{"label","url"}]` shortcuts shown in the sidebar after login. |
 
 ## Running in a container / Kubernetes

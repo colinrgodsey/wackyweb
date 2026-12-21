@@ -33,24 +33,25 @@ func main() {
 
 func run() error {
 	var (
-		configPath     string
-		wackypubBin    string
-		wsFlag         string
-		remoteAddr     string
-		remoteTokFile  string
-		remoteTLS      bool
-		remoteTLSCA    string
-		remoteTLSPin   string
-		remoteTLSCert  string
-		remoteTLSKey   string
-		listenAddr     string
-		lanBind        bool
-		tokenFile      string
-		publicOrigin   string
-		dataDir        string
-		appName        string
-		vapidSubject   string
-		healthcheckURL string
+		configPath       string
+		wackypubBin      string
+		wsFlag           string
+		remoteAddr       string
+		remoteTokFile    string
+		remoteTLS        bool
+		remoteTLSCA      string
+		remoteTLSPin     string
+		remoteTLSCert    string
+		remoteTLSKey     string
+		listenAddr       string
+		lanBind          bool
+		tokenFile        string
+		publicOrigin     string
+		dataDir          string
+		appName          string
+		vapidSubject     string
+		pushAllowPrivate bool
+		healthcheckURL   string
 	)
 	flag.StringVar(&configPath, "config", "", "optional JSON config file (or set WACKYWEB_CONFIG; CLI flags override config and env)")
 	flag.StringVar(&wackypubBin, "wackypub-bin", wackyclient.DefaultWackypubBin, "path to the wackypub binary spawned to serve or bridge the agent protocol")
@@ -69,6 +70,7 @@ func run() error {
 	flag.StringVar(&dataDir, "data-dir", "", "writable data directory for VAPID keys and push subscriptions (mounted volume in containers)")
 	flag.StringVar(&appName, "app-name", "", "application name shown in manifest.webmanifest (default \"wackyweb\")")
 	flag.StringVar(&vapidSubject, "vapid-subject", "", "RFC 8292 VAPID subject URI (mailto: or https://) to enable Web Push")
+	flag.BoolVar(&pushAllowPrivate, "push-allow-private-endpoints", false, "allow Web Push endpoints on loopback/private addresses (for local testing only; unsafe in production)")
 	flag.StringVar(&healthcheckURL, "healthcheck", "", "probe a running wackyweb /healthz URL and exit 0 if healthy (for distroless container HEALTHCHECK)")
 	flag.Parse()
 
@@ -135,6 +137,9 @@ func run() error {
 	}
 	if !seen["vapid-subject"] && cfg.VAPIDSubject != "" {
 		vapidSubject = cfg.VAPIDSubject
+	}
+	if !seen["push-allow-private-endpoints"] {
+		pushAllowPrivate = cfg.PushAllowPrivateEndpoints
 	}
 
 	wsExplicit := seen["ws"]
@@ -268,7 +273,10 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("open push subscriptions: %w", err)
 		}
-		pushSender = push.NewSender(vapidKeys, subStore, vapidSubject)
+		subStore.AllowPrivateEndpoints = pushAllowPrivate
+		pushSender = push.NewSenderWithOptions(vapidKeys, subStore, vapidSubject, push.SenderOptions{
+			AllowPrivateEndpoints: pushAllowPrivate,
+		})
 		pushWatcher = push.NewWatcher(server, wsDir, pushSender)
 		pushWatcher.Start(ctx)
 		defer pushWatcher.Wait()
@@ -295,6 +303,9 @@ func run() error {
 	pushNote := "push disabled (set vapid_subject to enable)"
 	if pushSender != nil {
 		pushNote = fmt.Sprintf("push enabled (%d subscriptions)", pushSender.Store.Count())
+		if pushAllowPrivate {
+			pushNote = fmt.Sprintf("push enabled (%d subscriptions; WARNING: private endpoints allowed)", pushSender.Store.Count())
+		}
 	}
 	fmt.Fprintf(os.Stderr, "wackyweb: listening on %s (%s; %s; %s)\n", lis.Addr(), scope, pushNote, targetDesc)
 

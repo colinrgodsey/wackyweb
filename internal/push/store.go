@@ -35,10 +35,11 @@ type Subscription struct {
 
 // Store persists push subscriptions to <dataDir>/subscriptions.json with mode 0600.
 type Store struct {
-	mu           sync.Mutex
-	path         string
-	subs         []Subscription
-	allowHTTPURL bool
+	mu                    sync.Mutex
+	path                  string
+	subs                  []Subscription
+	allowHTTPURL          bool
+	AllowPrivateEndpoints bool
 }
 
 // OpenStore loads existing subscriptions from <dataDir>/subscriptions.json (or initializes
@@ -82,8 +83,9 @@ func DecodeBase64URL(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(s)
 }
 
-// ValidateSubscription checks endpoint scheme/host and cryptographic validity of p256dh + auth.
-func ValidateSubscription(sub Subscription, allowHTTP bool) error {
+// ValidateSubscription checks endpoint scheme/host, private-IP policy, and cryptographic
+// validity of p256dh + auth.
+func ValidateSubscription(sub Subscription, allowHTTP, allowPrivate bool) error {
 	ep := strings.TrimSpace(sub.Endpoint)
 	if ep == "" || len(ep) > 2048 {
 		return errors.New("endpoint is required and must be <= 2048 bytes")
@@ -92,8 +94,16 @@ func ValidateSubscription(sub Subscription, allowHTTP bool) error {
 	if err != nil || u.Host == "" {
 		return errors.New("endpoint must be a valid URL")
 	}
+	if u.User != nil {
+		return errors.New("endpoint must not embed credentials")
+	}
 	if u.Scheme != "https" && !(allowHTTP && u.Scheme == "http") {
 		return errors.New("endpoint must use https://")
+	}
+	if !allowPrivate {
+		if err := CheckEndpointHost(u.Hostname()); err != nil {
+			return err
+		}
 	}
 	pubBytes, err := DecodeBase64URL(sub.Keys.P256DH)
 	if err != nil || len(pubBytes) != 65 || pubBytes[0] != 0x04 {
@@ -111,7 +121,7 @@ func ValidateSubscription(sub Subscription, allowHTTP bool) error {
 
 // Upsert inserts or updates a subscription keyed by endpoint and persists mode 0600.
 func (s *Store) Upsert(sub Subscription) error {
-	if err := ValidateSubscription(sub, s.allowHTTPURL); err != nil {
+	if err := ValidateSubscription(sub, s.allowHTTPURL, s.AllowPrivateEndpoints); err != nil {
 		return err
 	}
 	sub.Endpoint = strings.TrimSpace(sub.Endpoint)

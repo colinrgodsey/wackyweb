@@ -39,24 +39,25 @@ type ExternalLink struct {
 // File holds optional operator configuration stored outside the repository. CLI flags
 // explicitly passed on the command line override values from this file and env vars.
 type File struct {
-	Listen               string         `json:"listen,omitempty"`
-	LAN                  bool           `json:"lan,omitempty"`
-	TokenFile            string         `json:"token_file,omitempty"`
-	Workspace            string         `json:"workspace,omitempty"`
-	Remote               string         `json:"remote,omitempty"`
-	RemoteTokenFile      string         `json:"remote_token_file,omitempty"`
-	RemoteTLS            bool           `json:"remote_tls,omitempty"`
-	RemoteTLSCA          string         `json:"remote_tls_ca,omitempty"`
-	RemoteTLSFingerprint string         `json:"remote_tls_fingerprint,omitempty"`
-	RemoteTLSCert        string         `json:"remote_tls_cert,omitempty"`
-	RemoteTLSKey         string         `json:"remote_tls_key,omitempty"`
-	WackypubBin          string         `json:"wackypub_bin,omitempty"`
-	PublicOrigin         string         `json:"public_origin,omitempty"`
-	TrustedProxies       []string       `json:"trusted_proxies,omitempty"`
-	DataDir              string         `json:"data_dir,omitempty"`
-	AppName              string         `json:"app_name,omitempty"`
-	VAPIDSubject         string         `json:"vapid_subject,omitempty"`
-	ExternalLinks        []ExternalLink `json:"external_links,omitempty"`
+	Listen                    string         `json:"listen,omitempty"`
+	LAN                       bool           `json:"lan,omitempty"`
+	TokenFile                 string         `json:"token_file,omitempty"`
+	Workspace                 string         `json:"workspace,omitempty"`
+	Remote                    string         `json:"remote,omitempty"`
+	RemoteTokenFile           string         `json:"remote_token_file,omitempty"`
+	RemoteTLS                 bool           `json:"remote_tls,omitempty"`
+	RemoteTLSCA               string         `json:"remote_tls_ca,omitempty"`
+	RemoteTLSFingerprint      string         `json:"remote_tls_fingerprint,omitempty"`
+	RemoteTLSCert             string         `json:"remote_tls_cert,omitempty"`
+	RemoteTLSKey              string         `json:"remote_tls_key,omitempty"`
+	WackypubBin               string         `json:"wackypub_bin,omitempty"`
+	PublicOrigin              string         `json:"public_origin,omitempty"`
+	TrustedProxies            []string       `json:"trusted_proxies,omitempty"`
+	DataDir                   string         `json:"data_dir,omitempty"`
+	AppName                   string         `json:"app_name,omitempty"`
+	VAPIDSubject              string         `json:"vapid_subject,omitempty"`
+	PushAllowPrivateEndpoints bool           `json:"push_allow_private_endpoints,omitempty"`
+	ExternalLinks             []ExternalLink `json:"external_links,omitempty"`
 }
 
 // Load reads and strictly decodes a JSON configuration file. Unknown fields are rejected
@@ -152,6 +153,13 @@ func ApplyEnv(cfg *File) error {
 	}
 	if v := strings.TrimSpace(os.Getenv("WACKYWEB_VAPID_SUBJECT")); v != "" {
 		cfg.VAPIDSubject = v
+	}
+	if v := strings.TrimSpace(os.Getenv("WACKYWEB_PUSH_ALLOW_PRIVATE_ENDPOINTS")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("WACKYWEB_PUSH_ALLOW_PRIVATE_ENDPOINTS: %w", err)
+		}
+		cfg.PushAllowPrivateEndpoints = b
 	}
 	return Validate(cfg)
 }

@@ -8,16 +8,21 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,6 +183,7 @@ func TestSenderDeliveryAndPruneOn404And410(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.allowHTTPURL = true
+	store.AllowPrivateEndpoints = true
 
 	var (
 		mu      sync.Mutex
@@ -217,7 +223,7 @@ func TestSenderDeliveryAndPruneOn404And410(t *testing.T) {
 		}
 	}
 
-	sender := NewSender(vapid, store, "mailto:ops@example.test")
+	sender := NewSenderWithOptions(vapid, store, "mailto:ops@example.test", SenderOptions{AllowPrivateEndpoints: true})
 	wantNotif := Notification{
 		Title:   "alpha",
 		Body:    "Build completed cleanly.",
@@ -300,6 +306,7 @@ func TestWatcherNotifiesExternalAndSuppressesOriginatingDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.allowHTTPURL = true
+	store.AllowPrivateEndpoints = true
 
 	var (
 		mu         sync.Mutex
@@ -339,7 +346,7 @@ func TestWatcherNotifiesExternalAndSuppressesOriginatingDevice(t *testing.T) {
 	_ = store.Upsert(subA)
 	_ = store.Upsert(subB)
 
-	sender := NewSender(vapid, store, "mailto:ops@example.test")
+	sender := NewSenderWithOptions(vapid, store, "mailto:ops@example.test", SenderOptions{AllowPrivateEndpoints: true})
 	streamCh := make(chan *agentv1.SubscribeSessionResponse, 8)
 	fake := &fakeWatchClient{ids: []string{"alpha"}, stream: &fakeSubscribeStream{ch: streamCh}}
 
@@ -429,5 +436,213 @@ func TestWatcherNotifiesExternalAndSuppressesOriginatingDevice(t *testing.T) {
 	n := deliveries["/devA"][0]
 	if n.Title != "alpha" || n.Tag != "agent-alpha" || n.URL != "/?agent=alpha" || !strings.HasSuffix(n.Body, "…") || len([]rune(n.Body)) != maxBodyRunes {
 		t.Fatalf("unexpected trimmed notification: %+v (runes=%d)", n, len([]rune(n.Body)))
+	}
+}
+
+func TestCheckPublicIP(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1",
+		"127.255.255.254",
+		"::1",
+		"::ffff:127.0.0.1",
+		"10.0.0.1",
+		"10.96.0.1",
+		"172.16.0.1",
+		"172.31.255.254",
+		"fc00::1",
+		"fd12:3456::1",
+		"::ffff:10.0.0.1",
+		"169.254.169.254",
+		"169.254.1.1",
+		"fe80::1",
+		"fe80::1%eth0",
+		"::ffff:169.254.169.254",
+		"100.64.0.1",
+		"100.127.255.254",
+		"::ffff:100.64.0.1",
+		"0.0.0.0",
+		"0.1.2.3",
+		"::",
+		"224.0.0.1",
+		"239.255.255.250",
+		"255.255.255.255",
+		"240.0.0.1",
+		"ff02::1",
+		"ff0e::1",
+		"64:ff9b::10.0.0.1",
+		"64:ff9b::127.0.0.1",
+	}
+	for _, raw := range blocked {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", raw, err)
+		}
+		if err := CheckPublicIP(addr); err == nil {
+			t.Errorf("CheckPublicIP(%q) = nil, want error", raw)
+		}
+	}
+	// Also test the RFC 1918 192.168/16 block (IPv4 and IPv4-mapped IPv6).
+	for _, addr := range []netip.Addr{
+		netip.AddrFrom4([4]byte{192, 168, 0, 1}),
+		netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 0, 1}),
+	} {
+		if err := CheckPublicIP(addr); err == nil {
+			t.Errorf("CheckPublicIP(%s) = nil, want error", addr)
+		}
+	}
+
+	allowed := []string{
+		"8.8.8.8",
+		"1.1.1.1",
+		"100.63.255.255",
+		"100.128.0.1",
+		"172.15.0.1",
+		"172.32.0.1",
+		"2606:4700:4700::1111",
+		"2001:4860:4860::8888",
+	}
+	for _, raw := range allowed {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", raw, err)
+		}
+		if err := CheckPublicIP(addr); err != nil {
+			t.Errorf("CheckPublicIP(%q) = %v, want nil", raw, err)
+		}
+	}
+}
+
+func TestPushSSRFRefusesPrivateEndpointsAndProxyBypass(t *testing.T) {
+	dir := t.TempDir()
+	vapid, err := LoadOrGenerateVAPID(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var pushHits atomic.Int32
+	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		pushHits.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer pushSrv.Close()
+
+	// 1. Subscribe must refuse loopback, private, CGNAT, link-local, and localhost endpoints.
+	for _, badEP := range []string{
+		pushSrv.URL + "/sub",
+		"https://10.0.0.1/sub",
+		"https://100.64.0.1/sub",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://[::1]/sub",
+		"https://localhost/sub",
+	} {
+		sub, _, _ := makeTestSub(t, badEP, "bad")
+		if err := store.Upsert(sub); err == nil {
+			t.Fatalf("store.Upsert(%q) = nil, want refusal", badEP)
+		}
+	}
+
+	// 2. Even if an internal endpoint is already stored (e.g. edited on disk),
+	// sending MUST refuse at dial time and ignore HTTPS_PROXY / HTTP_PROXY env vars.
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer proxySrv.Close()
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+
+	store.AllowPrivateEndpoints = true
+	loopSub, _, _ := makeTestSub(t, pushSrv.URL+"/loop", "loop")
+	privSub, _, _ := makeTestSub(t, "https://10.0.0.1/priv", "priv")
+	if err := store.Upsert(loopSub); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Upsert(privSub); err != nil {
+		t.Fatal(err)
+	}
+	store.AllowPrivateEndpoints = false
+
+	defaultSender := NewSender(vapid, store, "mailto:ops@example.test")
+	// Trust pushSrv's cert on the sender's transport so any refusal is purely the dial guard.
+	certPool := x509.NewCertPool()
+	certPool.AddCert(pushSrv.Certificate())
+	defaultSender.Client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: certPool, MinVersion: tls.VersionTLS12}
+
+	resLoop, err := defaultSender.SendToEndpoint(context.Background(), Notification{Title: "t", Body: "b"}, loopSub.Endpoint)
+	if err != nil {
+		t.Fatalf("SendToEndpoint(loopback) lookup error: %v", err)
+	}
+	if resLoop.Sent != 0 || len(resLoop.Errors) != 1 || !strings.Contains(resLoop.Errors[0], "loopback") {
+		t.Fatalf("SendToEndpoint(loopback) = %+v, want dial loopback refusal", resLoop)
+	}
+	resPriv, err := defaultSender.SendToEndpoint(context.Background(), Notification{Title: "t", Body: "b"}, privSub.Endpoint)
+	if err != nil {
+		t.Fatalf("SendToEndpoint(10.0.0.1) lookup error: %v", err)
+	}
+	if resPriv.Sent != 0 || len(resPriv.Errors) != 1 || !strings.Contains(resPriv.Errors[0], "private") {
+		t.Fatalf("SendToEndpoint(10.0.0.1) = %+v, want dial private refusal", resPriv)
+	}
+	if pushHits.Load() != 0 {
+		t.Fatalf("pushSrv received %d requests while guard was active, want 0", pushHits.Load())
+	}
+	if proxyHits.Load() != 0 {
+		t.Fatalf("HTTPS_PROXY received %d requests, want 0 (proxy env must be ignored)", proxyHits.Load())
+	}
+
+	// 3. Public-looking hostname backed by httptest (simulating DNS resolving/rebinding to
+	// 127.0.0.1): subscribe succeeds, send is refused by dial Control unless opt-out is on.
+	_, port, err := net.SplitHostPort(pushSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubEP := "https://push.example.com:" + port + "/sub"
+	pubSub, _, _ := makeTestSub(t, pubEP, "pub-looking")
+	if err := store.Upsert(pubSub); err != nil {
+		t.Fatalf("Upsert(public-looking host) failed: %v", err)
+	}
+
+	makeMappedSender := func(allowPrivate bool) *Sender {
+		s := NewSenderWithOptions(vapid, store, "mailto:ops@example.test", SenderOptions{AllowPrivateEndpoints: allowPrivate})
+		tr := s.Client.Transport.(*http.Transport)
+		tr.TLSClientConfig = &tls.Config{RootCAs: certPool, MinVersion: tls.VersionTLS12}
+		dialer := NewDialer(allowPrivate)
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == "push.example.com:"+port {
+				addr = pushSrv.Listener.Addr().String()
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		return s
+	}
+
+	// Opt-out OFF: dial Control refuses the resolved 127.0.0.1 address.
+	blockedSender := makeMappedSender(false)
+	resBlocked, err := blockedSender.SendToEndpoint(context.Background(), Notification{Title: "t", Body: "b"}, pubEP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resBlocked.Sent != 0 || len(resBlocked.Errors) != 1 || !strings.Contains(resBlocked.Errors[0], "loopback") {
+		t.Fatalf("public-looking endpoint with opt-out OFF = %+v, want loopback refusal", resBlocked)
+	}
+	if pushHits.Load() != 0 {
+		t.Fatalf("pushSrv hits = %d with opt-out OFF, want 0", pushHits.Load())
+	}
+
+	// Opt-out ON: delivery succeeds.
+	allowedSender := makeMappedSender(true)
+	resAllowed, err := allowedSender.SendToEndpoint(context.Background(), Notification{Title: "t", Body: "b"}, pubEP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resAllowed.Sent != 1 || len(resAllowed.Errors) != 0 {
+		t.Fatalf("public-looking endpoint with opt-out ON = %+v, want sent=1 errors=0", resAllowed)
+	}
+	if pushHits.Load() != 1 {
+		t.Fatalf("pushSrv hits = %d with opt-out ON, want 1", pushHits.Load())
 	}
 }
