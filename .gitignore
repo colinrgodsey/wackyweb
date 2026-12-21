@@ -1,0 +1,20 @@
+# Compiled binaries
+/wackyweb
+/wacky-web
+
+# Local runtime secrets, config, and persisted data directories
+*.token
+.env
+.env.*
+config.json
+config.local.json
+vapid.json
+subscriptions.json
+data/
+.data/
+*.pid
+*.log
+
+# Python cache
+scripts/__pycache__/
+*.pyc

@@ -1,0 +1,12 @@
+.git
+.github
+deploy
+docs
+scripts
+testdata
+wackyweb
+wacky-web
+*.token
+*.log
+*.pid
+data
