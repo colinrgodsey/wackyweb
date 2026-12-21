@@ -14,11 +14,14 @@ import (
 
 	agentv1 "github.com/colinrgodsey/wackypub/pkg/agent/v1"
 	"github.com/colinrgodsey/wackyweb/internal/sessionview"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
 	scratchpadTextCacheMaxEntries = 128
 	scratchpadTextCacheMaxBytes   = 1 << 20 // 1 MiB cap per cached text entry
+	scratchpadRawCallTimeout      = 30 * time.Second
 )
 
 var (
@@ -115,19 +118,63 @@ func (c *scratchpadTextCache) set(agentID, entryID, text string) {
 	c.totalBytes += len(text)
 }
 
+// canonicalInlineImageMIME normalizes mimeType and reports whether it is in the strict
+// allowlist of raster image formats safe to render inline via <img>. SVG (image/svg+xml)
+// is explicitly excluded because SVG can embed script (XSS risk) and must always be
+// served as an attachment download.
+func canonicalInlineImageMIME(mimeType string) (string, bool) {
+	mt, _, err := mime.ParseMediaType(strings.TrimSpace(mimeType))
+	if err != nil {
+		return "", false
+	}
+	switch strings.ToLower(mt) {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return strings.ToLower(mt), true
+	default:
+		return "", false
+	}
+}
+
 // IsInlineImageMIME reports whether mimeType is in the strict allowlist of raster image
 // formats safe to render inline via <img>. SVG (image/svg+xml) is explicitly excluded
 // because SVG can embed script (XSS risk) and must always be served as a download.
 func IsInlineImageMIME(mimeType string) bool {
+	_, ok := canonicalInlineImageMIME(mimeType)
+	return ok
+}
+
+func downloadExtensionForMIME(mimeType string) string {
 	mt, _, err := mime.ParseMediaType(strings.TrimSpace(mimeType))
 	if err != nil {
-		return false
+		return ".bin"
 	}
 	switch strings.ToLower(mt) {
-	case "image/png", "image/jpeg", "image/gif", "image/webp":
-		return true
+	case "image/png":
+		return ".png"
+	case "image/jpeg":
+		return ".jpg"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	case "image/svg+xml":
+		return ".svg"
+	case "application/pdf":
+		return ".pdf"
+	case "text/plain":
+		return ".txt"
+	case "text/csv":
+		return ".csv"
+	case "application/json":
+		return ".json"
+	case "application/zip":
+		return ".zip"
+	case "application/gzip":
+		return ".gz"
+	case "application/x-tar":
+		return ".tar"
 	default:
-		return false
+		return ".bin"
 	}
 }
 
@@ -355,7 +402,81 @@ func parseOptionalNonNegInt32(r *http.Request, name string) (*int32, error) {
 	return &out, nil
 }
 
+// handleGetScratchpadRaw retrieves the raw bytes of a scratchpad entry via
+// GetScratchpadData (D125). Allowlisted raster images (png, jpeg, gif, webp) whose bytes
+// match their declared type are served inline unless ?download=1 is set; every other
+// type (including SVG, PDF, HTML, and arbitrary binaries) is forced to
+// application/octet-stream with Content-Disposition: attachment.
+func (s *Server) handleGetScratchpadRaw(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	entry := r.PathValue("entry")
+	if !sessionview.IsValidSentinelID(id) || !sessionview.IsValidSentinelID(entry) {
+		http.Error(w, "invalid agent or entry id", http.StatusBadRequest)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), scratchpadRawCallTimeout)
+	defer cancel()
+
+	resp, err := s.agents.GetScratchpadData(ctx, &agentv1.GetScratchpadDataRequest{
+		AgentId:      id,
+		EntryId:      entry,
+		WorkspaceDir: s.wsDir,
+	})
+	if err != nil {
+		writeScratchpadError(w, "reading scratchpad data", err)
+		return
+	}
+
+	data := resp.GetData()
+	rawMIME := resp.GetMimeType()
+	qDownload := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("download")))
+	forceDownload := qDownload == "1" || qDownload == "true"
+
+	inlineCT, allowInline := canonicalInlineImageMIME(rawMIME)
+	if allowInline && !forceDownload {
+		// Defense in depth: confirm actual payload magic bytes match the allowlisted
+		// raster image type so mislabeled SVG/HTML can never be served inline.
+		sniffCT, sniffOK := canonicalInlineImageMIME(http.DetectContentType(data))
+		if len(data) == 0 || !sniffOK || sniffCT != inlineCT {
+			allowInline = false
+		}
+	}
+
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	if allowInline && !forceDownload {
+		w.Header().Set("Content-Type", inlineCT)
+	} else {
+		filename := entry + downloadExtensionForMIME(rawMIME)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
+			"filename": filename,
+		}))
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
 func writeScratchpadError(w http.ResponseWriter, op string, err error) {
+	if st, ok := status.FromError(err); ok {
+		switch st.Code() {
+		case codes.NotFound:
+			http.Error(w, op+": "+st.Message(), http.StatusNotFound)
+			return
+		case codes.ResourceExhausted:
+			http.Error(w, op+": "+st.Message(), http.StatusRequestEntityTooLarge)
+			return
+		case codes.InvalidArgument:
+			http.Error(w, op+": "+st.Message(), http.StatusBadRequest)
+			return
+		case codes.Unimplemented:
+			http.Error(w, op+": "+st.Message(), http.StatusNotImplemented)
+			return
+		}
+	}
 	msg := err.Error()
 	low := strings.ToLower(msg)
 	switch {

@@ -954,6 +954,99 @@ button {
   flex-shrink: 0;
 }
 
+.sp-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.sp-card-actions a.sp-expand-open {
+  text-decoration: none;
+}
+
+.sp-image-body {
+  padding: 0.65rem;
+  background: var(--bg-code);
+  display: flex;
+  justify-content: center;
+}
+
+.sp-image-link {
+  display: block;
+  max-width: 100%;
+  border-radius: 7px;
+  overflow: hidden;
+  line-height: 0;
+}
+
+.sp-image-img {
+  display: block;
+  max-width: 100%;
+  max-height: 28rem;
+  width: auto;
+  height: auto;
+  border-radius: 7px;
+  background: var(--bg-app);
+}
+
+.sp-image-fallback {
+  padding: 0.75rem 0.9rem;
+  font-size: 0.83rem;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.sp-file-card {
+  width: 100%;
+  margin: 0.55rem 0;
+  padding: 0.6rem 0.8rem;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-disclosure);
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-family: var(--font-sans);
+}
+
+.sp-file-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-shrink: 0;
+}
+
+.sp-file-download {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.32rem 0.62rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-soft);
+  font-size: 0.8rem;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sp-file-download:hover {
+  background: var(--bg-elevated);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.sp-download-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
 /* Collapsed thinking & tool-call rows */
 .disclosure {
   background: var(--bg-disclosure);
@@ -1487,6 +1580,75 @@ button {
 .sp-match:hover {
   color: var(--text);
   background: var(--bg-elevated);
+}
+
+.sp-panel-binary {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0.85rem;
+  background: var(--bg-code);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.sp-panel-img-link {
+  display: block;
+  max-width: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  line-height: 0;
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+}
+
+.sp-panel-img {
+  display: block;
+  max-width: 100%;
+  width: auto;
+  height: auto;
+  margin: 0 auto;
+}
+
+.sp-panel-file-head {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.6rem 0.7rem;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+
+.sp-panel-binary-meta {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.79rem;
+  color: var(--text-muted);
+}
+
+.sp-panel-binary-note {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.sp-panel-binary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.sp-panel-download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  text-decoration: none;
 }
 
 .scratchpad-content {

@@ -1055,9 +1055,169 @@ function looksLikeMarkdown(text) {
   return false;
 }
 
+// Strict allowlist of raster image types rendered inline via <img>; SVG is never inlined.
+const INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+function normalizedMIME(mimeType) {
+  return String(mimeType || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+}
+
+function isInlineImageMIME(mimeType) {
+  return INLINE_IMAGE_MIMES.has(normalizedMIME(mimeType));
+}
+
+function isSVGMIME(mimeType) {
+  const mt = normalizedMIME(mimeType);
+  return mt === "image/svg+xml" || mt === "image/svg";
+}
+
+function scratchpadRawURL(agentId, entryId, download = false) {
+  return (
+    "/api/agents/" +
+    encodeURIComponent(agentId) +
+    "/scratchpads/" +
+    encodeURIComponent(entryId) +
+    "/raw" +
+    (download ? "?download=1" : "")
+  );
+}
+
 function makeFileIconSVG() {
   const tpl = $("#file-icon-tpl");
   return tpl.content.firstElementChild.cloneNode(true);
+}
+
+function makeDownloadIconSVG() {
+  const tpl = $("#download-icon-tpl");
+  return tpl.content.firstElementChild.cloneNode(true);
+}
+
+function makeScratchpadImageCard(agentId, entryId, meta) {
+  const box = document.createElement("div");
+  box.className = "sp-expand sp-image-card";
+  box.dataset.scratchpadId = entryId;
+
+  const rawURL = scratchpadRawURL(agentId, entryId, false);
+  const downloadURL = scratchpadRawURL(agentId, entryId, true);
+
+  const bar = document.createElement("div");
+  bar.className = "sp-expand-bar";
+  const barLeft = document.createElement("span");
+  barLeft.className = "sp-expand-bar-left";
+  const idSpan = document.createElement("span");
+  idSpan.className = "sp-expand-id";
+  idSpan.textContent = entryId;
+  const metaSpan = document.createElement("span");
+  const metaBits = [];
+  if (meta && meta.mimeType) metaBits.push(normalizedMIME(meta.mimeType));
+  if (meta && typeof meta.size === "number" && meta.size > 0) metaBits.push(formatBytes(meta.size));
+  metaSpan.textContent = metaBits.join(" · ");
+  barLeft.appendChild(idSpan);
+  barLeft.appendChild(metaSpan);
+
+  const actions = document.createElement("span");
+  actions.className = "sp-card-actions";
+  const dlLink = document.createElement("a");
+  dlLink.className = "sp-expand-open";
+  dlLink.href = downloadURL;
+  dlLink.setAttribute("download", "");
+  dlLink.textContent = "Download";
+  const openBtn = document.createElement("button");
+  openBtn.type = "button";
+  openBtn.className = "sp-expand-open";
+  openBtn.textContent = "Open";
+  openBtn.addEventListener("click", () => openScratchpadEntryById(agentId, entryId));
+  actions.appendChild(dlLink);
+  actions.appendChild(openBtn);
+
+  bar.appendChild(barLeft);
+  bar.appendChild(actions);
+  box.appendChild(bar);
+
+  const body = document.createElement("div");
+  body.className = "sp-image-body";
+  const link = document.createElement("a");
+  link.className = "sp-image-link";
+  link.href = rawURL;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.title = "Open full size";
+
+  const img = document.createElement("img");
+  img.className = "sp-image-img";
+  img.src = rawURL;
+  img.alt = "Scratchpad " + entryId;
+  img.loading = "lazy";
+  img.addEventListener("error", () => {
+    body.replaceChildren();
+    const fallback = document.createElement("div");
+    fallback.className = "sp-image-fallback";
+    fallback.textContent = "Image preview unavailable (" + entryId + ")";
+    body.appendChild(fallback);
+  });
+
+  link.appendChild(img);
+  body.appendChild(link);
+  box.appendChild(body);
+  return box;
+}
+
+function makeScratchpadFileCard(agentId, entryId, meta) {
+  const card = document.createElement("div");
+  card.className = "sp-file-card";
+  card.dataset.scratchpadId = entryId;
+
+  const left = document.createElement("span");
+  left.className = "sp-data-left";
+  left.appendChild(makeFileIconSVG());
+
+  const info = document.createElement("span");
+  info.className = "sp-data-info";
+  const idEl = document.createElement("span");
+  idEl.className = "sp-data-id";
+  idEl.textContent = entryId;
+
+  const bits = [];
+  const mimeType = meta && meta.mimeType ? normalizedMIME(meta.mimeType) : "application/octet-stream";
+  bits.push(mimeType);
+  if (meta && typeof meta.size === "number" && meta.size > 0) {
+    bits.push(formatBytes(meta.size));
+  }
+  const metaEl = document.createElement("span");
+  metaEl.className = "sp-data-meta";
+  metaEl.textContent = bits.join(" · ");
+
+  info.appendChild(idEl);
+  info.appendChild(metaEl);
+  left.appendChild(info);
+
+  const actions = document.createElement("span");
+  actions.className = "sp-file-actions";
+
+  const openBtn = document.createElement("button");
+  openBtn.type = "button";
+  openBtn.className = "sp-expand-open";
+  openBtn.textContent = "Open";
+  openBtn.addEventListener("click", () => openScratchpadEntryById(agentId, entryId));
+
+  const dl = document.createElement("a");
+  dl.className = "sp-file-download";
+  dl.href = scratchpadRawURL(agentId, entryId, true);
+  dl.setAttribute("download", "");
+  dl.appendChild(makeDownloadIconSVG());
+  const dlTxt = document.createElement("span");
+  dlTxt.textContent = "Download";
+  dl.appendChild(dlTxt);
+
+  actions.appendChild(openBtn);
+  actions.appendChild(dl);
+
+  card.appendChild(left);
+  card.appendChild(actions);
+  return card;
 }
 
 async function openScratchpadEntryById(agentId, entryId) {
@@ -1223,11 +1383,13 @@ function renderExpandSentinel(container, agentId, seg) {
       if (nearBottom) scrollTranscriptToBottom();
       return;
     }
-    if (meta.isBinary) {
+    if (meta.isBinary || isInlineImageMIME(meta.mimeType) || isSVGMIME(meta.mimeType)) {
       const nearBottom = isNearTranscriptBottom();
-      // Binary entries (images/files; SVG is never inlined) render as a compact card until
-      // GetScratchpadData raw reads are available.
-      slot.replaceWith(makeScratchpadDataCard(agentId, seg, meta));
+      if (isInlineImageMIME(meta.mimeType)) {
+        slot.replaceWith(makeScratchpadImageCard(agentId, seg.id, meta));
+      } else {
+        slot.replaceWith(makeScratchpadFileCard(agentId, seg.id, meta));
+      }
       if (nearBottom) scrollTranscriptToBottom();
       return;
     }
@@ -1235,7 +1397,11 @@ function renderExpandSentinel(container, agentId, seg) {
     if (!slot.isConnected || currentAgent !== agentId) return;
     const nearBottom = isNearTranscriptBottom();
     if (fetched.status === "binary") {
-      slot.replaceWith(makeScratchpadDataCard(agentId, seg, meta));
+      if (isInlineImageMIME(meta.mimeType)) {
+        slot.replaceWith(makeScratchpadImageCard(agentId, seg.id, meta));
+      } else {
+        slot.replaceWith(makeScratchpadFileCard(agentId, seg.id, meta));
+      }
       if (nearBottom) scrollTranscriptToBottom();
       return;
     }
@@ -1729,7 +1895,11 @@ async function loadScratchpads() {
     idSpan.textContent = e.id;
     const sizeSpan = document.createElement("span");
     sizeSpan.className = "sp-meta";
-    sizeSpan.textContent = e.isBinary ? "binary" : e.lines + " lines";
+    sizeSpan.textContent = e.isBinary
+      ? isInlineImageMIME(e.mimeType)
+        ? "image"
+        : "file"
+      : e.lines + " lines";
     top.appendChild(idSpan);
     top.appendChild(sizeSpan);
 
@@ -1753,11 +1923,93 @@ function showScratchpadListView() {
   scratchpadOffset = 0;
   $("#scratchpad-viewer").hidden = true;
   $("#scratchpad-list-view").hidden = false;
+  $("#scratchpad-binary-view").hidden = true;
+  $("#scratchpad-binary-view").replaceChildren();
+  $("#scratchpad-content").hidden = false;
   $("#scratchpad-content").textContent = "";
   $("#scratchpad-matches").replaceChildren();
   $("#scratchpad-search-meta").hidden = true;
   $("#scratchpad-query").value = "";
   $("#scratchpad-more").hidden = true;
+}
+
+function renderScratchpadPanelBinary(agentId, entry) {
+  const container = $("#scratchpad-binary-view");
+  container.replaceChildren();
+  container.hidden = false;
+
+  const rawURL = scratchpadRawURL(agentId, entry.id, false);
+  const downloadURL = scratchpadRawURL(agentId, entry.id, true);
+  const mimeLabel = entry.mimeType ? normalizedMIME(entry.mimeType) : "application/octet-stream";
+
+  if (isInlineImageMIME(entry.mimeType)) {
+    const link = document.createElement("a");
+    link.className = "sp-panel-img-link";
+    link.href = rawURL;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.title = "Open full size";
+
+    const img = document.createElement("img");
+    img.className = "sp-panel-img";
+    img.src = rawURL;
+    img.alt = "Scratchpad " + entry.id;
+    img.addEventListener("error", () => {
+      link.replaceWith(
+        (() => {
+          const fallback = document.createElement("div");
+          fallback.className = "sp-image-fallback";
+          fallback.textContent = "Image preview unavailable (" + entry.id + ")";
+          return fallback;
+        })()
+      );
+    });
+    link.appendChild(img);
+    container.appendChild(link);
+  } else {
+    const header = document.createElement("div");
+    header.className = "sp-panel-file-head";
+    header.appendChild(makeFileIconSVG());
+    const idEl = document.createElement("span");
+    idEl.className = "sp-data-id";
+    idEl.textContent = entry.id;
+    header.appendChild(idEl);
+    container.appendChild(header);
+  }
+
+  const metaLine = document.createElement("p");
+  metaLine.className = "sp-panel-binary-meta";
+  metaLine.textContent = mimeLabel + " · " + formatBytes(entry.size);
+  container.appendChild(metaLine);
+
+  if (isSVGMIME(entry.mimeType)) {
+    const note = document.createElement("p");
+    note.className = "sp-panel-binary-note";
+    note.textContent = "SVG entries are served as downloads and never rendered inline.";
+    container.appendChild(note);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "sp-panel-binary-actions";
+  if (isInlineImageMIME(entry.mimeType)) {
+    const full = document.createElement("a");
+    full.className = "btn-subtle sp-panel-download";
+    full.href = rawURL;
+    full.target = "_blank";
+    full.rel = "noopener noreferrer";
+    full.textContent = "Open full size";
+    actions.appendChild(full);
+  }
+  const dl = document.createElement("a");
+  dl.className = "btn-subtle sp-panel-download";
+  dl.href = downloadURL;
+  dl.setAttribute("download", "");
+  dl.appendChild(makeDownloadIconSVG());
+  const dlTxt = document.createElement("span");
+  dlTxt.textContent = "Download";
+  dl.appendChild(dlTxt);
+  actions.appendChild(dl);
+  container.appendChild(actions);
 }
 
 async function openScratchpadEntry(entry) {
@@ -1774,12 +2026,16 @@ async function openScratchpadEntry(entry) {
   $("#scratchpad-query").value = "";
   $("#scratchpad-more").hidden = true;
 
-  if (entry.isBinary) {
+  if (entry.isBinary || isInlineImageMIME(entry.mimeType) || isSVGMIME(entry.mimeType)) {
     $("#scratchpad-search-form").hidden = true;
-    $("#scratchpad-content").textContent =
-      "(binary entry: " + (entry.mimeType || "unknown") + ", " + formatBytes(entry.size) + " — not viewable as text)";
+    $("#scratchpad-content").hidden = true;
+    $("#scratchpad-content").textContent = "";
+    renderScratchpadPanelBinary(agentId, entry);
     return;
   }
+  $("#scratchpad-binary-view").hidden = true;
+  $("#scratchpad-binary-view").replaceChildren();
+  $("#scratchpad-content").hidden = false;
   $("#scratchpad-search-form").hidden = false;
   $("#scratchpad-content").textContent = "Loading…";
   await loadScratchpadRange(agentId, entry, 0, false);

@@ -1,5 +1,5 @@
-github.com/colinrgodsey/wackypub v0.0.0-20261221044407-230b86f2e872 h1:LidNTxDaT+nU1x2s9l9JcsLnSICbmifDsgvVLsOdZhc=
-github.com/colinrgodsey/wackypub v0.0.0-20261221044407-230b86f2e872/go.mod h1:IQGMm8Ezqu4ry6R3+MlSvLtT4OyqO3DJF3l7hCnN0po=
+github.com/colinrgodsey/wackypub v0.0.0-20261221184246-d8aed561694a h1:70zuLuRsp86c5+6WveBD0Ps/zhr8SyAHuWIGEGRp8co=
+github.com/colinrgodsey/wackypub v0.0.0-20261221184246-d8aed561694a/go.mod h1:IQGMm8Ezqu4ry6R3+MlSvLtT4OyqO3DJF3l7hCnN0po=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=

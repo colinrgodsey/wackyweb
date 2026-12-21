@@ -22,6 +22,7 @@ type AgentClient interface {
 	CancelTurn(ctx context.Context, in *agentv1.CancelTurnRequest, opts ...grpc.CallOption) (*agentv1.CancelTurnResponse, error)
 	ListScratchpads(ctx context.Context, in *agentv1.ListScratchpadsRequest, opts ...grpc.CallOption) (*agentv1.ListScratchpadsResponse, error)
 	GetScratchpad(ctx context.Context, in *agentv1.GetScratchpadRequest, opts ...grpc.CallOption) (*agentv1.GetScratchpadResponse, error)
+	GetScratchpadData(ctx context.Context, in *agentv1.GetScratchpadDataRequest, opts ...grpc.CallOption) (*agentv1.GetScratchpadDataResponse, error)
 	SearchScratchpad(ctx context.Context, in *agentv1.SearchScratchpadRequest, opts ...grpc.CallOption) (*agentv1.SearchScratchpadResponse, error)
 	AddMedia(ctx context.Context, in *agentv1.AddMediaRequest, opts ...grpc.CallOption) (*agentv1.AddMediaResponse, error)
 	SubscribeSession(ctx context.Context, in *agentv1.SubscribeSessionRequest, opts ...grpc.CallOption) (agentv1.AgentService_SubscribeSessionClient, error)

@@ -190,6 +190,7 @@
       </form>
       <p id="scratchpad-search-meta" class="panel-meta" hidden></p>
       <ul id="scratchpad-matches" class="scratchpad-matches"></ul>
+      <div id="scratchpad-binary-view" class="sp-panel-binary" hidden></div>
       <pre id="scratchpad-content" class="scratchpad-content"></pre>
       <button id="scratchpad-more" class="btn-subtle panel-more" type="button" hidden>Load more lines</button>
     </div>
@@ -206,6 +207,14 @@
   <svg class="sp-data-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M6 3.5h5.5L15 7v9.5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/>
     <polyline points="11.5 3.5 11.5 7 15 7"/>
+  </svg>
+</template>
+
+<template id="download-icon-tpl">
+  <svg class="sp-download-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M10 3.5v9"/>
+    <polyline points="6.5 9.5 10 13 13.5 9.5"/>
+    <path d="M4.5 15.5h11"/>
   </svg>
 </template>
 
