@@ -23,16 +23,17 @@ import (
 )
 
 type fakeAgentClient struct {
-	mu                 sync.Mutex
-	historyTurns       []*agentv1.SessionTurn
-	lastAfterSeq       int64
-	inspectLocksFn     func(ctx context.Context, req *agentv1.InspectAgentLocksRequest) (*agentv1.InspectAgentLocksResponse, error)
-	streamFn           func(ctx context.Context, req *agentv1.AddAndGenerateTurnStreamRequest) (agentv1.AgentService_AddAndGenerateTurnStreamClient, error)
-	cancelFn           func(ctx context.Context, req *agentv1.CancelTurnRequest) (*agentv1.CancelTurnResponse, error)
-	listScratchpadsFn  func(ctx context.Context, req *agentv1.ListScratchpadsRequest) (*agentv1.ListScratchpadsResponse, error)
-	getScratchpadFn    func(ctx context.Context, req *agentv1.GetScratchpadRequest) (*agentv1.GetScratchpadResponse, error)
-	searchScratchpadFn func(ctx context.Context, req *agentv1.SearchScratchpadRequest) (*agentv1.SearchScratchpadResponse, error)
-	addMediaFn         func(ctx context.Context, req *agentv1.AddMediaRequest) (*agentv1.AddMediaResponse, error)
+	mu                  sync.Mutex
+	historyTurns        []*agentv1.SessionTurn
+	lastAfterSeq        int64
+	inspectLocksFn      func(ctx context.Context, req *agentv1.InspectAgentLocksRequest) (*agentv1.InspectAgentLocksResponse, error)
+	streamFn            func(ctx context.Context, req *agentv1.AddAndGenerateTurnStreamRequest) (agentv1.AgentService_AddAndGenerateTurnStreamClient, error)
+	cancelFn            func(ctx context.Context, req *agentv1.CancelTurnRequest) (*agentv1.CancelTurnResponse, error)
+	listScratchpadsFn   func(ctx context.Context, req *agentv1.ListScratchpadsRequest) (*agentv1.ListScratchpadsResponse, error)
+	getScratchpadFn     func(ctx context.Context, req *agentv1.GetScratchpadRequest) (*agentv1.GetScratchpadResponse, error)
+	getScratchpadDataFn func(ctx context.Context, req *agentv1.GetScratchpadDataRequest) (*agentv1.GetScratchpadDataResponse, error)
+	searchScratchpadFn  func(ctx context.Context, req *agentv1.SearchScratchpadRequest) (*agentv1.SearchScratchpadResponse, error)
+	addMediaFn          func(ctx context.Context, req *agentv1.AddMediaRequest) (*agentv1.AddMediaResponse, error)
 }
 
 func (f *fakeAgentClient) ListAgents(ctx context.Context, in *agentv1.ListAgentsRequest, opts ...grpc.CallOption) (*agentv1.ListAgentsResponse, error) {
@@ -77,6 +78,13 @@ func (f *fakeAgentClient) ListScratchpads(ctx context.Context, in *agentv1.ListS
 
 func (f *fakeAgentClient) GetScratchpad(ctx context.Context, in *agentv1.GetScratchpadRequest, opts ...grpc.CallOption) (*agentv1.GetScratchpadResponse, error) {
 	return f.getScratchpadFn(ctx, in)
+}
+
+func (f *fakeAgentClient) GetScratchpadData(ctx context.Context, in *agentv1.GetScratchpadDataRequest, opts ...grpc.CallOption) (*agentv1.GetScratchpadDataResponse, error) {
+	if f.getScratchpadDataFn == nil {
+		return nil, status.Error(codes.Unimplemented, "GetScratchpadData not configured in fake")
+	}
+	return f.getScratchpadDataFn(ctx, in)
 }
 
 func (f *fakeAgentClient) SearchScratchpad(ctx context.Context, in *agentv1.SearchScratchpadRequest, opts ...grpc.CallOption) (*agentv1.SearchScratchpadResponse, error) {

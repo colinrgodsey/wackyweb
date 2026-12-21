@@ -146,6 +146,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/agents/{id}/scratchpads", s.requireSession(s.handleListScratchpads))
 	s.mux.HandleFunc("GET /api/agents/{id}/scratchpads/{entry}", s.requireSession(s.handleGetScratchpad))
 	s.mux.HandleFunc("GET /api/agents/{id}/scratchpads/{entry}/search", s.requireSession(s.handleSearchScratchpad))
+	s.mux.HandleFunc("GET /api/agents/{id}/scratchpad/{entry}/raw", s.requireSession(s.handleGetScratchpadRaw))
 	s.mux.HandleFunc("POST /api/agents/{id}/media", s.requireSession(s.handleAddMedia))
 
 	s.mux.HandleFunc("GET /api/push/config", s.requireSession(s.handlePushConfig))
