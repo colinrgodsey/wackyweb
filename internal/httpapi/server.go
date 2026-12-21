@@ -52,6 +52,7 @@ type Server struct {
 	sessions       *auth.Sessions
 	limiter        *auth.LoginLimiter
 	busy           busyCache
+	spTextCache    scratchpadTextCache
 	mux            *http.ServeMux
 }
 

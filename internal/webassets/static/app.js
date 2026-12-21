@@ -6,6 +6,7 @@ const $ = (sel) => document.querySelector(sel);
 
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const SCRATCHPAD_PAGE_LINES = 200;
+const EXPAND_COLLAPSE_LINES = 40;
 const BUSY_POLL_MS = 3000;
 const MOBILE_QUERY = "(max-width: 860px)";
 const PINNED_STORAGE_KEY = "wacky_web_pinned_agents";
@@ -20,6 +21,9 @@ let localStreamAgent = null;
 let localStreamHasText = false;
 let localStreamSince = "";
 let pinnedAgents = loadPinnedAgents();
+let scratchpadIndexCache = new Map();
+let scratchpadIndexInFlight = new Map();
+let scratchpadTextCache = new Map();
 let currentAgent = null;
 let lastSeq = 0;
 let loadedTurns = [];
@@ -114,6 +118,9 @@ function showLogin() {
   isLoggedIn = false;
   stopBusyPolling();
   busyAgents = {};
+  scratchpadIndexCache.clear();
+  scratchpadIndexInFlight.clear();
+  scratchpadTextCache.clear();
   localStreamAgent = null;
   localStreamHasText = false;
   localStreamSince = "";
@@ -806,7 +813,7 @@ function renderTranscriptItems(turns, appendOnly) {
           flushTools();
           const prose = document.createElement("div");
           prose.className = "prose";
-          renderProse(prose, p.text);
+          renderProseWithSentinels(prose, p.text, p.segments, currentAgent);
           modelBlock.appendChild(prose);
         }
       }
@@ -814,7 +821,7 @@ function renderTranscriptItems(turns, appendOnly) {
       flushTools();
       const prose = document.createElement("div");
       prose.className = "prose";
-      renderProse(prose, turn.text);
+      renderProseWithSentinels(prose, turn.text, null, currentAgent);
       modelBlock.appendChild(prose);
     }
   }
@@ -856,6 +863,426 @@ function appendNote(text, optimistic = false) {
   li.textContent = text;
   $("#transcript").appendChild(li);
   scrollTranscriptToBottom();
+}
+
+// Inline scratchpad sentinel helpers (<SCRATCHPAD_EXPAND> & <SCRATCHPAD_DATA>, D61).
+const SENTINEL_TAG_RE = /<(SCRATCHPAD_EXPAND|SCRATCHPAD_DATA)\s+([^>]+?)\s*\/?>/gi;
+const SENTINEL_ATTR_RE = /(?:^|\s)(id|size|lines|mime_type|mime)=\\?["']([^"'\\\s]+)\\?["']/gi;
+const SAFE_SENTINEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function parseSentinelsJS(text) {
+  const src = String(text || "");
+  const low = src.toLowerCase();
+  if (!low.includes("<scratchpad_expand") && !low.includes("<scratchpad_data")) {
+    return null;
+  }
+  const out = [];
+  let foundAny = false;
+  const appendText = (s) => {
+    if (!s) return;
+    if (out.length > 0 && out[out.length - 1].kind === "text") {
+      out[out.length - 1].text += s;
+    } else {
+      out.push({ kind: "text", text: s });
+    }
+  };
+  const parseChunk = (chunk) => {
+    SENTINEL_TAG_RE.lastIndex = 0;
+    let cursor = 0;
+    let m;
+    while ((m = SENTINEL_TAG_RE.exec(chunk)) !== null) {
+      const start = m.index;
+      const end = SENTINEL_TAG_RE.lastIndex;
+      if (start > 0 && chunk[start - 1] === "<") {
+        appendText(chunk.slice(cursor, end));
+        cursor = end;
+        continue;
+      }
+      const kind = m[1].toUpperCase() === "SCRATCHPAD_EXPAND" ? "expand" : "data";
+      const seg = { kind, raw: m[0] };
+      SENTINEL_ATTR_RE.lastIndex = 0;
+      let am;
+      while ((am = SENTINEL_ATTR_RE.exec(m[2])) !== null) {
+        const k = am[1].toLowerCase();
+        const v = am[2].trim();
+        if (k === "id" && !seg.id) seg.id = v;
+        else if (k === "size") {
+          const n = parseInt(v, 10);
+          if (Number.isFinite(n) && n >= 0) seg.size = n;
+        } else if (k === "lines") {
+          const n = parseInt(v, 10);
+          if (Number.isFinite(n) && n >= 0) seg.lines = n;
+        } else if ((k === "mime_type" || k === "mime") && !seg.mimeType) {
+          seg.mimeType = v;
+        }
+      }
+      if (!seg.id || !SAFE_SENTINEL_ID_RE.test(seg.id) || seg.id.includes("..")) {
+        appendText(chunk.slice(cursor, end));
+        cursor = end;
+        continue;
+      }
+      appendText(chunk.slice(cursor, start));
+      out.push(seg);
+      foundAny = true;
+      cursor = end;
+    }
+    appendText(chunk.slice(cursor));
+  };
+
+  const lines = src.match(/[^\n]*\n|[^\n]+/g) || [];
+  let buf = "";
+  let inFence = false;
+  for (const line of lines) {
+    if (line.trimStart().startsWith("```")) {
+      if (!inFence) {
+        if (buf) {
+          parseChunk(buf);
+          buf = "";
+        }
+        inFence = true;
+        appendText(line);
+      } else {
+        inFence = false;
+        appendText(line);
+      }
+      continue;
+    }
+    if (inFence) appendText(line);
+    else buf += line;
+  }
+  if (buf) parseChunk(buf);
+  return foundAny ? out : null;
+}
+
+async function ensureScratchpadIndex(agentId, force = false) {
+  if (!agentId) return new Map();
+  const cached = scratchpadIndexCache.get(agentId);
+  if (cached && !force) return cached;
+  const inflightKey = agentId + (force ? ":force" : "");
+  if (scratchpadIndexInFlight.has(inflightKey)) {
+    return scratchpadIndexInFlight.get(inflightKey);
+  }
+  const p = (async () => {
+    try {
+      const res = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/scratchpads", {
+        credentials: "same-origin",
+      });
+      if (res.status === 401) {
+        showLogin();
+        return new Map();
+      }
+      if (!res.ok) return cached || new Map();
+      const data = await res.json();
+      const map = new Map();
+      for (const e of data.entries || []) {
+        if (e && e.id) map.set(e.id, e);
+      }
+      scratchpadIndexCache.set(agentId, map);
+      return map;
+    } catch {
+      return cached || new Map();
+    } finally {
+      scratchpadIndexInFlight.delete(inflightKey);
+    }
+  })();
+  scratchpadIndexInFlight.set(inflightKey, p);
+  return p;
+}
+
+async function lookupScratchpadMeta(agentId, entryId) {
+  let map = await ensureScratchpadIndex(agentId, false);
+  if (!map.has(entryId)) {
+    map = await ensureScratchpadIndex(agentId, true);
+  }
+  return map.get(entryId) || null;
+}
+
+async function fetchScratchpadFullText(agentId, entryId) {
+  const key = agentId + ":" + entryId;
+  if (scratchpadTextCache.has(key)) return scratchpadTextCache.get(key);
+  try {
+    const res = await fetch(
+      "/api/agents/" + encodeURIComponent(agentId) + "/scratchpads/" + encodeURIComponent(entryId),
+      { credentials: "same-origin" }
+    );
+    if (res.status === 401) {
+      showLogin();
+      return { status: "unavailable" };
+    }
+    if (res.status === 415) {
+      const out = { status: "binary" };
+      scratchpadTextCache.set(key, out);
+      return out;
+    }
+    if (!res.ok) {
+      return { status: "unavailable" };
+    }
+    const data = await res.json();
+    const out = { status: "ok", text: String(data.text || "") };
+    scratchpadTextCache.set(key, out);
+    return out;
+  } catch {
+    return { status: "unavailable" };
+  }
+}
+
+function looksLikeMarkdown(text) {
+  const src = String(text || "").replaceAll("\r\n", "\n");
+  const trimmed = src.trim();
+  if (!trimmed) return false;
+  // Raw JSON or unified diffs should stay code blocks.
+  if (trimmed.startsWith("diff --git ") || (/^---\s/m.test(trimmed) && /^\+\+\+\s/m.test(trimmed))) {
+    return false;
+  }
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      JSON.parse(trimmed);
+      return false;
+    } catch {
+      // Not valid JSON; continue heuristic.
+    }
+  }
+  if (
+    /^#{1,4}\s+\S/m.test(src) ||
+    /^[-*]\s+\S/m.test(src) ||
+    /^\d+\.\s+\S/m.test(src) ||
+    /^>\s+\S/m.test(src) ||
+    /^```/m.test(src) ||
+    /\*\*[^*\n]+\*\*/.test(src)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function makeFileIconSVG() {
+  const tpl = $("#file-icon-tpl");
+  return tpl.content.firstElementChild.cloneNode(true);
+}
+
+async function openScratchpadEntryById(agentId, entryId) {
+  if (!agentId || !entryId) return;
+  setScratchpadPanel(true);
+  await loadScratchpads();
+  if (currentAgent !== agentId) return;
+  const meta = await lookupScratchpadMeta(agentId, entryId);
+  if (currentAgent !== agentId) return;
+  if (meta) {
+    await openScratchpadEntry(meta);
+  } else {
+    $("#scratchpad-error").textContent = "Scratchpad entry " + entryId + " is unavailable.";
+    $("#scratchpad-error").hidden = false;
+  }
+}
+
+function makeUnavailableChip(entryId) {
+  const span = document.createElement("span");
+  span.className = "sp-unavailable";
+  span.textContent = "scratchpad " + entryId + " (unavailable)";
+  span.title = "Scratchpad entry " + entryId + " is missing or evicted";
+  return span;
+}
+
+function makeScratchpadDataCard(agentId, seg, meta) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "sp-data-card";
+  btn.dataset.scratchpadId = seg.id;
+
+  const left = document.createElement("span");
+  left.className = "sp-data-left";
+  left.appendChild(makeFileIconSVG());
+
+  const info = document.createElement("span");
+  info.className = "sp-data-info";
+  const idEl = document.createElement("span");
+  idEl.className = "sp-data-id";
+  idEl.textContent = seg.id;
+
+  const bits = [];
+  const size = meta && typeof meta.size === "number" ? meta.size : seg.size;
+  const lines = meta && typeof meta.lines === "number" ? meta.lines : seg.lines;
+  const mimeType = (meta && meta.mimeType) || seg.mimeType || "";
+  const isBinary = !!(meta && meta.isBinary);
+  if (typeof size === "number" && size > 0) bits.push(formatBytes(size));
+  if (isBinary || mimeType) {
+    bits.push(mimeType || "binary");
+  } else if (typeof lines === "number" && lines > 0) {
+    bits.push(lines + " line" + (lines === 1 ? "" : "s"));
+  }
+  const metaEl = document.createElement("span");
+  metaEl.className = "sp-data-meta";
+  metaEl.textContent = bits.length > 0 ? bits.join(" · ") : "Scratchpad entry";
+
+  info.appendChild(idEl);
+  info.appendChild(metaEl);
+  left.appendChild(info);
+
+  const action = document.createElement("span");
+  action.className = "sp-data-action";
+  action.textContent = "Open →";
+
+  btn.appendChild(left);
+  btn.appendChild(action);
+  btn.addEventListener("click", () => openScratchpadEntryById(agentId, seg.id));
+  return btn;
+}
+
+function renderExpandedTextBox(slot, agentId, entryId, text, meta) {
+  const box = document.createElement("div");
+  box.className = "sp-expand";
+  box.dataset.scratchpadId = entryId;
+
+  const normalized = String(text || "").replaceAll("\r\n", "\n").replace(/\n$/, "");
+  const allLines = normalized === "" ? [] : normalized.split("\n");
+  const totalLines = allLines.length;
+  const isMd = looksLikeMarkdown(normalized);
+
+  const bar = document.createElement("div");
+  bar.className = "sp-expand-bar";
+  const barLeft = document.createElement("span");
+  barLeft.className = "sp-expand-bar-left";
+  const idSpan = document.createElement("span");
+  idSpan.className = "sp-expand-id";
+  idSpan.textContent = entryId;
+  const metaSpan = document.createElement("span");
+  const metaBits = [totalLines + " line" + (totalLines === 1 ? "" : "s")];
+  if (meta && typeof meta.size === "number" && meta.size > 0) {
+    metaBits.push(formatBytes(meta.size));
+  }
+  metaSpan.textContent = metaBits.join(" · ");
+  barLeft.appendChild(idSpan);
+  barLeft.appendChild(metaSpan);
+
+  const openBtn = document.createElement("button");
+  openBtn.type = "button";
+  openBtn.className = "sp-expand-open";
+  openBtn.textContent = "Open";
+  openBtn.addEventListener("click", () => openScratchpadEntryById(agentId, entryId));
+  bar.appendChild(barLeft);
+  bar.appendChild(openBtn);
+  box.appendChild(bar);
+
+  const body = document.createElement("div");
+  body.className = "sp-expand-body" + (isMd ? "" : " is-code");
+  box.appendChild(body);
+
+  let expanded = totalLines <= EXPAND_COLLAPSE_LINES;
+  box.classList.toggle("is-collapsed", !expanded);
+  const paintBody = () => {
+    body.replaceChildren();
+    const visibleText = expanded ? normalized : allLines.slice(0, EXPAND_COLLAPSE_LINES).join("\n");
+    if (isMd) {
+      const mdWrap = document.createElement("div");
+      mdWrap.className = "prose";
+      renderProse(mdWrap, visibleText);
+      body.appendChild(mdWrap);
+    } else {
+      const pre = document.createElement("pre");
+      pre.className = "code-block";
+      const code = document.createElement("code");
+      code.textContent = visibleText;
+      pre.appendChild(code);
+      body.appendChild(pre);
+    }
+  };
+  paintBody();
+
+  if (totalLines > EXPAND_COLLAPSE_LINES) {
+    const footer = document.createElement("div");
+    footer.className = "sp-expand-footer";
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "sp-expand-more";
+    toggle.textContent = "Show all " + totalLines + " lines";
+    toggle.addEventListener("click", () => {
+      expanded = !expanded;
+      box.classList.toggle("is-collapsed", !expanded);
+      paintBody();
+      toggle.textContent = expanded ? "Show fewer lines" : "Show all " + totalLines + " lines";
+    });
+    footer.appendChild(toggle);
+    box.appendChild(footer);
+  }
+
+  slot.replaceWith(box);
+}
+
+function renderExpandSentinel(container, agentId, seg) {
+  const slot = document.createElement("div");
+  slot.className = "sp-unavailable";
+  slot.textContent = "Loading scratchpad " + seg.id + "…";
+  container.appendChild(slot);
+
+  (async () => {
+    const meta = await lookupScratchpadMeta(agentId, seg.id);
+    if (!slot.isConnected || currentAgent !== agentId) return;
+    if (!meta) {
+      const nearBottom = isNearTranscriptBottom();
+      slot.replaceWith(makeUnavailableChip(seg.id));
+      if (nearBottom) scrollTranscriptToBottom();
+      return;
+    }
+    if (meta.isBinary) {
+      const nearBottom = isNearTranscriptBottom();
+      // Binary entries (images/files; SVG is never inlined) render as a compact card until
+      // GetScratchpadData raw reads are available.
+      slot.replaceWith(makeScratchpadDataCard(agentId, seg, meta));
+      if (nearBottom) scrollTranscriptToBottom();
+      return;
+    }
+    const fetched = await fetchScratchpadFullText(agentId, seg.id);
+    if (!slot.isConnected || currentAgent !== agentId) return;
+    const nearBottom = isNearTranscriptBottom();
+    if (fetched.status === "binary") {
+      slot.replaceWith(makeScratchpadDataCard(agentId, seg, meta));
+      if (nearBottom) scrollTranscriptToBottom();
+      return;
+    }
+    if (fetched.status !== "ok") {
+      slot.replaceWith(makeUnavailableChip(seg.id));
+      if (nearBottom) scrollTranscriptToBottom();
+      return;
+    }
+    renderExpandedTextBox(slot, agentId, seg.id, fetched.text, meta);
+    if (nearBottom) scrollTranscriptToBottom();
+  })();
+}
+
+function renderDataSentinel(container, agentId, seg) {
+  const card = makeScratchpadDataCard(agentId, seg, null);
+  container.appendChild(card);
+
+  // Enrich metadata from ListScratchpads if the tag omitted size/lines/mime.
+  (async () => {
+    const meta = await lookupScratchpadMeta(agentId, seg.id);
+    if (!card.isConnected || currentAgent !== agentId) return;
+    if (meta) {
+      card.replaceWith(makeScratchpadDataCard(agentId, seg, meta));
+    }
+  })();
+}
+
+function renderProseWithSentinels(container, src, preParsedSegments, agentId) {
+  container.replaceChildren();
+  const segs = Array.isArray(preParsedSegments) && preParsedSegments.length > 0 ? preParsedSegments : parseSentinelsJS(src);
+  if (!segs || !agentId) {
+    renderProse(container, src);
+    return;
+  }
+  for (const seg of segs) {
+    if (seg.kind === "text") {
+      if (seg.text && seg.text.trim() !== "") {
+        const sub = document.createElement("div");
+        renderProse(sub, seg.text);
+        while (sub.firstChild) container.appendChild(sub.firstChild);
+      }
+    } else if (seg.kind === "expand") {
+      renderExpandSentinel(container, agentId, seg);
+    } else if (seg.kind === "data") {
+      renderDataSentinel(container, agentId, seg);
+    }
+  }
 }
 
 // Safe DOM-only Markdown prose renderer (no innerHTML, offline, CSP-safe).

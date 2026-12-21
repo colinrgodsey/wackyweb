@@ -4,12 +4,101 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	agentv1 "github.com/colinrgodsey/wackypub/pkg/agent/v1"
+	"github.com/colinrgodsey/wackyweb/internal/sessionview"
 )
+
+const (
+	scratchpadTextCacheMaxEntries = 128
+	scratchpadTextCacheMaxBytes   = 1 << 20 // 1 MiB cap per cached text entry
+)
+
+var (
+	scratchpadTextCacheTTL = 60 * time.Second
+	scratchpadNow          = time.Now
+)
+
+type cachedScratchpadText struct {
+	text      string
+	expiresAt time.Time
+}
+
+type scratchpadTextCache struct {
+	mu      sync.Mutex
+	entries map[string]cachedScratchpadText
+}
+
+func (c *scratchpadTextCache) get(agentID, entryID string) (string, bool) {
+	now := scratchpadNow()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return "", false
+	}
+	key := agentID + "\x00" + entryID
+	e, ok := c.entries[key]
+	if !ok {
+		return "", false
+	}
+	if !now.Before(e.expiresAt) {
+		delete(c.entries, key)
+		return "", false
+	}
+	return e.text, true
+}
+
+func (c *scratchpadTextCache) set(agentID, entryID, text string) {
+	if len(text) > scratchpadTextCacheMaxBytes {
+		return
+	}
+	now := scratchpadNow()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]cachedScratchpadText)
+	}
+	if len(c.entries) >= scratchpadTextCacheMaxEntries {
+		for k, v := range c.entries {
+			if !now.Before(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= scratchpadTextCacheMaxEntries {
+			// Evict an entry to stay strictly bounded.
+			for k := range c.entries {
+				delete(c.entries, k)
+				break
+			}
+		}
+	}
+	c.entries[agentID+"\x00"+entryID] = cachedScratchpadText{
+		text:      text,
+		expiresAt: now.Add(scratchpadTextCacheTTL),
+	}
+}
+
+// IsInlineImageMIME reports whether mimeType is in the strict allowlist of raster image
+// formats safe to render inline via <img>. SVG (image/svg+xml) is explicitly excluded
+// because SVG can embed script (XSS risk) and must always be served as a download.
+func IsInlineImageMIME(mimeType string) bool {
+	mt, _, err := mime.ParseMediaType(strings.TrimSpace(mimeType))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(mt) {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return true
+	default:
+		return false
+	}
+}
 
 type scratchpadSummary struct {
 	ID        string `json:"id"`
@@ -82,10 +171,15 @@ func (s *Server) handleListScratchpads(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleGetScratchpad reads one scratchpad entry's text content, optionally paginated via
-// ?skip_lines and ?num_lines. Read-only: binary entries cannot be read back as text.
+// ?skip_lines and ?num_lines. Full-entry text reads (immutable entries) are cached briefly
+// server-side per (agent, entry) to avoid redundant RPCs during inline sentinel expansion.
 func (s *Server) handleGetScratchpad(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	entry := r.PathValue("entry")
+	if !sessionview.IsValidSentinelID(id) || !sessionview.IsValidSentinelID(entry) {
+		http.Error(w, "invalid agent or entry id", http.StatusBadRequest)
+		return
+	}
 
 	skipLines, err := parseOptionalNonNegInt32(r, "skip_lines")
 	if err != nil {
@@ -96,6 +190,19 @@ func (s *Server) handleGetScratchpad(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "bad num_lines", http.StatusBadRequest)
 		return
+	}
+
+	cacheable := skipLines == nil && numLines == nil
+	if cacheable {
+		if text, ok := s.spTextCache.get(id, entry); ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(scratchpadContentResponse{
+				ID:   entry,
+				Text: text,
+			})
+			return
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), agentCallTimeout)
@@ -113,11 +220,16 @@ func (s *Server) handleGetScratchpad(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	text := resp.GetText()
+	if cacheable {
+		s.spTextCache.set(id, entry, text)
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(scratchpadContentResponse{
 		ID:   entry,
-		Text: resp.GetText(),
+		Text: text,
 	})
 }
 
