@@ -333,11 +333,37 @@ button {
   height: 7px;
   border-radius: 50%;
   background: var(--text-muted);
+  color: var(--text-muted);
   flex-shrink: 0;
+  position: relative;
 }
 
 .status-dot.ok {
   background: var(--ok);
+  color: var(--ok);
+}
+
+.status-dot.busy::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  opacity: 0.6;
+  transform: scale(1);
+  animation: status-dot-pulse 1.4s cubic-bezier(0.2, 0.6, 0.35, 1) infinite;
+  pointer-events: none;
+}
+
+@keyframes status-dot-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.6;
+  }
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
 }
 
 .agent-name {
@@ -545,9 +571,13 @@ button {
 
 .topbar-agent {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 0.55rem;
   min-width: 0;
+}
+
+.topbar-busy-dot {
+  margin-right: -0.05rem;
 }
 
 .topbar-title {
@@ -887,6 +917,68 @@ button {
   color: var(--text-muted);
   font-style: italic;
   padding: 0.15rem 0.25rem;
+}
+
+/* Open-chat typing indicator (three 6px dots in --text-muted) */
+.typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0.35rem 0.15rem;
+}
+
+.typing-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.3;
+  animation: typing-dot-fade 1.2s ease-in-out infinite;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+.typing-label {
+  display: none;
+  margin-left: 0.25rem;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+}
+
+@keyframes typing-dot-fade {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+  }
+  40% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-dot.busy::after {
+    animation: none;
+    inset: -3px;
+    border: 1.5px solid currentColor;
+    opacity: 0.65;
+    transform: none;
+  }
+
+  .typing-dot {
+    animation: none;
+    opacity: 0.75;
+  }
+
+  .typing-label {
+    display: inline;
+  }
 }
 
 /* Rounded Composer */

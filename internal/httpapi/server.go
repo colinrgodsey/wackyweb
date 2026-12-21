@@ -51,6 +51,7 @@ type Server struct {
 	logWriter      io.Writer
 	sessions       *auth.Sessions
 	limiter        *auth.LoginLimiter
+	busy           busyCache
 	mux            *http.ServeMux
 }
 
@@ -137,6 +138,7 @@ func (s *Server) routes() {
 
 	s.mux.HandleFunc("GET /api/links", s.requireSession(s.handleLinks))
 	s.mux.HandleFunc("GET /api/agents", s.requireSession(s.handleAgents))
+	s.mux.HandleFunc("GET /api/agents/busy", s.requireSession(s.handleAgentsBusy))
 	s.mux.HandleFunc("GET /api/agents/{id}/history", s.requireSession(s.handleHistory))
 	s.mux.HandleFunc("POST /api/agents/{id}/turns", s.requireSession(s.handleSendTurn))
 	s.mux.HandleFunc("POST /api/agents/{id}/cancel", s.requireSession(s.handleCancelTurn))
