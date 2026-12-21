@@ -23,6 +23,7 @@ type AgentClient interface {
 	GetScratchpad(ctx context.Context, in *agentv1.GetScratchpadRequest, opts ...grpc.CallOption) (*agentv1.GetScratchpadResponse, error)
 	SearchScratchpad(ctx context.Context, in *agentv1.SearchScratchpadRequest, opts ...grpc.CallOption) (*agentv1.SearchScratchpadResponse, error)
 	AddMedia(ctx context.Context, in *agentv1.AddMediaRequest, opts ...grpc.CallOption) (*agentv1.AddMediaResponse, error)
+	SubscribeSession(ctx context.Context, in *agentv1.SubscribeSessionRequest, opts ...grpc.CallOption) (agentv1.AgentService_SubscribeSessionClient, error)
 }
 
 // Compile-time proof the narrowed view matches the real protocol client.

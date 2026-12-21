@@ -121,3 +121,50 @@ func TestGlobalRateLimitAcrossAddresses(t *testing.T) {
 		t.Fatalf("expected positive global RetryAfter, got %v", rem)
 	}
 }
+
+func TestTokenRotationRevokesAllSessions(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, "token")
+	tok1 := strings.Repeat("a", MinTokenLength)
+	tok2 := strings.Repeat("b", MinTokenLength+8)
+	if err := os.WriteFile(tokPath, []byte(tok1+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sessions := NewSessions()
+	ts, err := NewFileTokenStore(tokPath, sessions.RevokeAll)
+	if err != nil {
+		t.Fatalf("NewFileTokenStore: %v", err)
+	}
+	if !ts.Equal(tok1) {
+		t.Fatal("expected initial token match")
+	}
+
+	s1, err := sessions.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := sessions.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sessions.Valid(s1) || !sessions.Valid(s2) {
+		t.Fatal("expected sessions valid before rotation")
+	}
+
+	if err := os.WriteFile(tokPath, []byte(tok2+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !ts.CheckRotation() {
+		t.Fatal("expected CheckRotation to report change")
+	}
+	if sessions.Valid(s1) || sessions.Valid(s2) {
+		t.Fatal("expected all sessions revoked after token rotation")
+	}
+	if ts.Equal(tok1) {
+		t.Fatal("old token must no longer match")
+	}
+	if !ts.Equal(tok2) {
+		t.Fatal("new token must match")
+	}
+}

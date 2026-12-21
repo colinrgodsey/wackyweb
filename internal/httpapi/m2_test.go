@@ -79,6 +79,10 @@ func (f *fakeAgentClient) AddMedia(ctx context.Context, in *agentv1.AddMediaRequ
 	return f.addMediaFn(ctx, in)
 }
 
+func (f *fakeAgentClient) SubscribeSession(ctx context.Context, in *agentv1.SubscribeSessionRequest, opts ...grpc.CallOption) (agentv1.AgentService_SubscribeSessionClient, error) {
+	return nil, errors.New("not configured in fake")
+}
+
 type fakeTurnStream struct {
 	ctx    context.Context
 	recvFn func() (*agentv1.AddAndGenerateTurnStreamResponse, error)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	agentv1 "github.com/colinrgodsey/wackypub/pkg/agent/v1"
 	"google.golang.org/grpc/codes"
@@ -17,6 +18,10 @@ import (
 // maxTurnBody bounds the user message body; 1MB of text is already a very long chat
 // message.
 const maxTurnBody = 1 << 20
+
+// sseHeartbeatInterval sends an SSE comment keepalive well below Cloudflare's 100s
+// idle proxy timeout so quiet LLM/tool stretches never drop the stream.
+var sseHeartbeatInterval = 25 * time.Second
 
 // turnEvent is one Server-Sent Event relayed to the browser while a turn streams.
 type turnEvent struct {
@@ -37,14 +42,23 @@ func (s *Server) handleSendTurn(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
 	var body struct {
-		Message string `json:"message"`
+		Message      string `json:"message"`
+		PushEndpoint string `json:"pushEndpoint,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, maxTurnBody)).Decode(&body); err != nil || strings.TrimSpace(body.Message) == "" {
 		http.Error(w, "bad request: message is required", http.StatusBadRequest)
 		return
 	}
 
-	stream, err := s.agents.AddAndGenerateTurnStream(r.Context(), &agentv1.AddAndGenerateTurnStreamRequest{
+	if s.pushWatcher != nil && strings.TrimSpace(body.PushEndpoint) != "" {
+		tok := s.pushWatcher.BeginLocalTurn(id, strings.TrimSpace(body.PushEndpoint))
+		defer s.pushWatcher.EndLocalTurn(tok)
+	}
+
+	streamCtx, streamCancel := context.WithCancel(r.Context())
+	defer streamCancel()
+
+	stream, err := s.agents.AddAndGenerateTurnStream(streamCtx, &agentv1.AddAndGenerateTurnStreamRequest{
 		AgentId:      id,
 		UserMessage:  body.Message,
 		WorkspaceDir: s.wsDir,
@@ -63,25 +77,62 @@ func (s *Server) handleSendTurn(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 
+	type recvResult struct {
+		resp *agentv1.AddAndGenerateTurnStreamResponse
+		err  error
+	}
+	recvCh := make(chan recvResult, 1)
+	go func() {
+		defer close(recvCh)
+		for {
+			resp, err := stream.Recv()
+			select {
+			case recvCh <- recvResult{resp: resp, err: err}:
+			case <-streamCtx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	heartbeat := time.NewTicker(sseHeartbeatInterval)
+	defer heartbeat.Stop()
+
 	for {
-		resp, err := stream.Recv()
-		switch {
-		case err == io.EOF:
-			writeEvent(w, flusher, canFlush, turnEvent{Type: "done"})
+		select {
+		case <-r.Context().Done():
 			return
-		case err != nil:
-			if r.Context().Err() != nil {
+		case <-heartbeat.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				return
 			}
-			if status.Code(err) == codes.Canceled || errors.Is(err, context.Canceled) {
-				writeEvent(w, flusher, canFlush, turnEvent{Type: "cancelled"})
+			if canFlush {
+				flusher.Flush()
+			}
+		case item, ok := <-recvCh:
+			if !ok {
 				return
 			}
-			writeEvent(w, flusher, canFlush, turnEvent{Type: "error", Error: err.Error()})
-			return
-		default:
-			if ev, ok := eventFromChunk(resp); ok {
-				writeEvent(w, flusher, canFlush, ev)
+			switch {
+			case item.err == io.EOF:
+				writeEvent(w, flusher, canFlush, turnEvent{Type: "done"})
+				return
+			case item.err != nil:
+				if r.Context().Err() != nil {
+					return
+				}
+				if status.Code(item.err) == codes.Canceled || errors.Is(item.err, context.Canceled) {
+					writeEvent(w, flusher, canFlush, turnEvent{Type: "cancelled"})
+					return
+				}
+				writeEvent(w, flusher, canFlush, turnEvent{Type: "error", Error: item.err.Error()})
+				return
+			default:
+				if ev, ok := eventFromChunk(item.resp); ok {
+					writeEvent(w, flusher, canFlush, ev)
+				}
 			}
 		}
 	}

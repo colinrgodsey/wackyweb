@@ -8,6 +8,7 @@ const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const SCRATCHPAD_PAGE_LINES = 200;
 const MOBILE_QUERY = "(max-width: 860px)";
 const PINNED_STORAGE_KEY = "wacky_web_pinned_agents";
+const PUSH_ENDPOINT_KEY = "wacky_web_push_endpoint";
 
 let agentsCache = [];
 let pinnedAgents = loadPinnedAgents();
@@ -18,6 +19,27 @@ let streamAbort = null;
 let scratchpadOpen = false;
 let currentScratchpadEntry = null;
 let scratchpadOffset = 0;
+let swRegistration = null;
+let pushConfig = { enabled: false, vapidPublicKey: "" };
+let activePushEndpoint = loadStoredPushEndpoint();
+
+function loadStoredPushEndpoint() {
+  try {
+    return localStorage.getItem(PUSH_ENDPOINT_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function saveStoredPushEndpoint(ep) {
+  activePushEndpoint = ep || "";
+  try {
+    if (ep) localStorage.setItem(PUSH_ENDPOINT_KEY, ep);
+    else localStorage.removeItem(PUSH_ENDPOINT_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 function loadPinnedAgents() {
   try {
@@ -113,6 +135,13 @@ async function loadAgents() {
   showApp();
   renderAgents(agentsCache);
   loadExternalLinks();
+  initNotifications();
+
+  const requestedAgent = consumeRequestedAgent();
+  if (requestedAgent && agentsCache.some((a) => a.id === requestedAgent)) {
+    openAgent(requestedAgent);
+    return;
+  }
 
   if (!currentAgent && agentsCache.length > 0) {
     if (isMobile()) {
@@ -122,6 +151,22 @@ async function loadAgents() {
       openAgent(first.id);
     }
   }
+}
+
+function consumeRequestedAgent() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const id = params.get("agent");
+    if (id) {
+      const clean = new URL(window.location.href);
+      clean.searchParams.delete("agent");
+      window.history.replaceState({}, "", clean.pathname + clean.search + clean.hash);
+      return id;
+    }
+  } catch {
+    // Ignore URL errors.
+  }
+  return null;
 }
 
 async function loadExternalLinks() {
@@ -797,10 +842,14 @@ $("#send-form").addEventListener("submit", async (e) => {
   let sawTerminal = false;
   let sawDone = false;
   try {
+    const turnReq = { message };
+    if (activePushEndpoint) {
+      turnReq.pushEndpoint = activePushEndpoint;
+    }
     const res = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message }),
+      body: JSON.stringify(turnReq),
       credentials: "same-origin",
       signal: ac.signal,
     });
@@ -1292,6 +1341,282 @@ $("#logout").addEventListener("click", async () => {
 });
 
 window.addEventListener("resize", updateScrim);
+
+// Keep composer anchored above the virtual keyboard in iOS standalone PWA mode.
+function syncVisualViewport() {
+  if (!window.visualViewport) return;
+  document.documentElement.style.setProperty("--vv-height", Math.round(window.visualViewport.height) + "px");
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", syncVisualViewport);
+  syncVisualViewport();
+}
+
+// PWA Service Worker & Web Push Notifications (secure contexts only).
+function isIOSDevice() {
+  const ua = navigator.userAgent || "";
+  return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function isStandaloneMode() {
+  return window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+}
+
+function setNotifyHint(text, cls = "") {
+  const el = $("#notify-hint");
+  el.textContent = text || "";
+  el.className = "notify-hint" + (cls ? " " + cls : "");
+  el.hidden = !text;
+}
+
+function setNotifyUI(subscribed, enabled, label) {
+  const toggle = $("#notify-toggle");
+  const actions = $("#notify-actions");
+  toggle.disabled = !enabled;
+  toggle.setAttribute("aria-pressed", subscribed ? "true" : "false");
+  toggle.textContent = label || (subscribed ? "On" : "Off");
+  actions.hidden = !subscribed;
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const pad = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const b64 = (base64String + pad).replaceAll("-", "+").replaceAll("_", "/");
+  const raw = atob(b64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    out[i] = raw.charCodeAt(i);
+  }
+  return out;
+}
+
+function arrayBufferToBase64URL(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+function defaultDeviceLabel() {
+  const ua = navigator.userAgent || "";
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/iPad/i.test(ua)) return "iPad";
+  if (/Android/i.test(ua)) return "Android";
+  if (/Mac/i.test(ua)) return "Mac";
+  if (/Linux/i.test(ua)) return "Linux";
+  if (/Windows/i.test(ua)) return "Windows";
+  return "Browser";
+}
+
+function registerServiceWorkerIfSecure() {
+  if (!window.isSecureContext || !("serviceWorker" in navigator)) {
+    return null;
+  }
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (msg && msg.type === "open-agent" && typeof msg.agentId === "string" && msg.agentId) {
+      if (agentsCache.some((a) => a.id === msg.agentId)) {
+        openAgent(msg.agentId);
+      }
+    }
+  });
+  return navigator.serviceWorker
+    .register("/sw.js", { scope: "/" })
+    .then((reg) => {
+      swRegistration = reg;
+      return reg;
+    })
+    .catch(() => null);
+}
+
+const swReadyPromise = registerServiceWorkerIfSecure();
+
+async function initNotifications() {
+  if (!window.isSecureContext) {
+    setNotifyUI(false, false, "Off");
+    setNotifyHint("HTTPS required for push.");
+    return;
+  }
+  if (isIOSDevice() && !isStandaloneMode()) {
+    setNotifyUI(false, false, "Off");
+    setNotifyHint("Install to Home Screen for push notifications.");
+    return;
+  }
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+    setNotifyUI(false, false, "Off");
+    setNotifyHint("Push not supported in this browser.");
+    return;
+  }
+
+  let res;
+  try {
+    res = await fetch("/api/push/config", { credentials: "same-origin" });
+  } catch {
+    setNotifyUI(false, false, "Off");
+    setNotifyHint("Could not check push config.");
+    return;
+  }
+  if (!res.ok) {
+    setNotifyUI(false, false, "Off");
+    setNotifyHint("Push unavailable.");
+    return;
+  }
+  pushConfig = await res.json();
+  if (!pushConfig.enabled || !pushConfig.vapidPublicKey) {
+    setNotifyUI(false, false, "Off");
+    setNotifyHint("Push not configured on server.");
+    return;
+  }
+  if (Notification.permission === "denied") {
+    setNotifyUI(false, false, "Blocked");
+    setNotifyHint("Blocked in browser settings.", "err");
+    return;
+  }
+
+  try {
+    const reg = swRegistration || (swReadyPromise ? await swReadyPromise : await navigator.serviceWorker.ready);
+    swRegistration = reg;
+    const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
+    if (sub) {
+      saveStoredPushEndpoint(sub.endpoint);
+      setNotifyUI(true, true, "On");
+      setNotifyHint("");
+    } else {
+      saveStoredPushEndpoint("");
+      setNotifyUI(false, true, "Off");
+      setNotifyHint("");
+    }
+  } catch {
+    setNotifyUI(false, true, "Off");
+    setNotifyHint("");
+  }
+}
+
+$("#notify-toggle").addEventListener("click", async () => {
+  if (!window.isSecureContext || !pushConfig.enabled || !pushConfig.vapidPublicKey) return;
+  const toggle = $("#notify-toggle");
+  const isCurrentlyOn = toggle.getAttribute("aria-pressed") === "true";
+  toggle.disabled = true;
+  setNotifyHint("");
+
+  try {
+    const reg = swRegistration || (swReadyPromise ? await swReadyPromise : await navigator.serviceWorker.ready);
+    if (!reg || !reg.pushManager) {
+      setNotifyUI(false, false, "Off");
+      setNotifyHint("Service worker unavailable.", "err");
+      return;
+    }
+
+    if (isCurrentlyOn) {
+      const sub = await reg.pushManager.getSubscription();
+      const endpoint = sub ? sub.endpoint : activePushEndpoint;
+      if (sub) {
+        await sub.unsubscribe();
+      }
+      if (endpoint) {
+        await fetch("/api/push/subscribe", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ endpoint }),
+          credentials: "same-origin",
+        });
+      }
+      saveStoredPushEndpoint("");
+      setNotifyUI(false, true, "Off");
+      setNotifyHint("Notifications disabled.");
+      return;
+    }
+
+    // Ask for Notification permission ONLY inside a user tap.
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted") {
+      setNotifyUI(false, perm !== "denied", perm === "denied" ? "Blocked" : "Off");
+      setNotifyHint(perm === "denied" ? "Blocked in browser settings." : "Permission dismissed.", "err");
+      return;
+    }
+
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(pushConfig.vapidPublicKey),
+      });
+    }
+    const p256dhBuf = sub.getKey("p256dh");
+    const authBuf = sub.getKey("auth");
+    if (!p256dhBuf || !authBuf) {
+      throw new Error("Browser returned incomplete push keys");
+    }
+
+    const res = await fetch("/api/push/subscribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        endpoint: sub.endpoint,
+        keys: {
+          p256dh: arrayBufferToBase64URL(p256dhBuf),
+          auth: arrayBufferToBase64URL(authBuf),
+        },
+        label: defaultDeviceLabel(),
+      }),
+      credentials: "same-origin",
+    });
+    if (res.status === 401) {
+      showLogin();
+      return;
+    }
+    if (!res.ok) {
+      throw new Error("Subscribe failed (" + res.status + ")");
+    }
+    saveStoredPushEndpoint(sub.endpoint);
+    setNotifyUI(true, true, "On");
+    setNotifyHint("Subscribed on this device.", "ok");
+  } catch (err) {
+    setNotifyUI(false, true, "Off");
+    setNotifyHint("Could not update notifications: " + err.message, "err");
+  }
+});
+
+$("#notify-test").addEventListener("click", async () => {
+  const btn = $("#notify-test");
+  btn.disabled = true;
+  setNotifyHint("Sending test…");
+  try {
+    const res = await fetch("/api/push/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        endpoint: activePushEndpoint || "",
+        agentId: currentAgent || "",
+      }),
+      credentials: "same-origin",
+    });
+    if (res.status === 401) {
+      showLogin();
+      return;
+    }
+    if (!res.ok) {
+      setNotifyHint("Test failed (" + res.status + ")", "err");
+      return;
+    }
+    const data = await res.json();
+    if (data.sent > 0) {
+      setNotifyHint("Test notification sent.", "ok");
+    } else if (data.pruned > 0) {
+      saveStoredPushEndpoint("");
+      setNotifyUI(false, true, "Off");
+      setNotifyHint("Subscription expired; please re-enable.", "err");
+    } else {
+      const msg = Array.isArray(data.errors) && data.errors.length ? data.errors[0] : "No delivery";
+      setNotifyHint("Test failed: " + msg, "err");
+    }
+  } catch (err) {
+    setNotifyHint("Test failed: " + err.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 // readEvents parses a "data: <json>\n\n"-framed stream (SSE framing, read by hand
 // because a POST body means the native EventSource API cannot be used here).

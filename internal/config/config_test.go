@@ -67,7 +67,7 @@ func TestLoadValidAndStrict(t *testing.T) {
 		}
 	}
 
-	// Remote mode + public proxy + data_dir config fields.
+	// Remote mode + public proxy + data_dir + PWA/push config fields.
 	remPath := filepath.Join(dir, "remote.json")
 	if err := os.WriteFile(remPath, []byte(`{
 		"listen": ":8787",
@@ -76,7 +76,10 @@ func TestLoadValidAndStrict(t *testing.T) {
 		"remote_token_file": "/etc/wackyweb/remote-token",
 		"public_origin": "https://chat.example.test/",
 		"trusted_proxies": ["127.0.0.1", "10.0.0.0/8", "::1"],
-		"data_dir": "/var/lib/wackyweb"
+		"data_dir": "/var/lib/wackyweb",
+		"app_name": "my-agents",
+		"vapid_subject": "mailto:ops@example.test",
+		"push_allow_private_endpoints": true
 	}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -84,11 +87,11 @@ func TestLoadValidAndStrict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(remote): %v", err)
 	}
-	if remCfg.Remote != "wss://bridge.example.test/v1/bridge" || remCfg.PublicOrigin != "https://chat.example.test" || len(remCfg.TrustedProxies) != 3 || remCfg.DataDir != "/var/lib/wackyweb" {
+	if remCfg.Remote != "wss://bridge.example.test/v1/bridge" || remCfg.PublicOrigin != "https://chat.example.test" || len(remCfg.TrustedProxies) != 3 || remCfg.DataDir != "/var/lib/wackyweb" || remCfg.AppName != "my-agents" || remCfg.VAPIDSubject != "mailto:ops@example.test" || !remCfg.PushAllowPrivateEndpoints {
 		t.Fatalf("unexpected remote cfg: %+v", remCfg)
 	}
 
-	// Invalid remote / proxy / origin / mismatched mTLS pairs are rejected.
+	// Invalid remote / proxy / origin / VAPID / mismatched mTLS pairs are rejected.
 	for _, raw := range []string{
 		`{"remote":"ftp://bridge.example.test/v1"}`,
 		`{"remote":"wss://user:pass@bridge.example.test/v1/bridge"}`,
@@ -96,6 +99,8 @@ func TestLoadValidAndStrict(t *testing.T) {
 		`{"remote_tls_cert":"/etc/cert.pem"}`,
 		`{"public_origin":"https://chat.example.test/subpath"}`,
 		`{"trusted_proxies":["not-an-ip"]}`,
+		`{"vapid_subject":"http://insecure.example.test"}`,
+		`{"vapid_subject":"mailto:no-at-sign"}`,
 	} {
 		p := filepath.Join(dir, "badrem.json")
 		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
@@ -115,12 +120,15 @@ func TestApplyEnv(t *testing.T) {
 	t.Setenv("WACKYWEB_PUBLIC_ORIGIN", "https://chat.example.test/")
 	t.Setenv("WACKYWEB_TRUSTED_PROXIES", "127.0.0.1, 10.244.0.0/16")
 	t.Setenv("WACKYWEB_DATA_DIR", "/data")
+	t.Setenv("WACKYWEB_APP_NAME", "env-agents")
+	t.Setenv("WACKYWEB_VAPID_SUBJECT", "https://chat.example.test")
+	t.Setenv("WACKYWEB_PUSH_ALLOW_PRIVATE_ENDPOINTS", "true")
 
 	var cfg File
 	if err := ApplyEnv(&cfg); err != nil {
 		t.Fatalf("ApplyEnv: %v", err)
 	}
-	if cfg.Listen != ":8080" || cfg.Remote != "https://bridge.example.test/v1/rpc" || cfg.PublicOrigin != "https://chat.example.test" || len(cfg.TrustedProxies) != 2 || cfg.DataDir != "/data" {
+	if cfg.Listen != ":8080" || cfg.Remote != "https://bridge.example.test/v1/rpc" || cfg.PublicOrigin != "https://chat.example.test" || len(cfg.TrustedProxies) != 2 || cfg.DataDir != "/data" || cfg.AppName != "env-agents" || cfg.VAPIDSubject != "https://chat.example.test" || !cfg.PushAllowPrivateEndpoints {
 		t.Fatalf("unexpected env cfg: %+v", cfg)
 	}
 }
