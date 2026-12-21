@@ -26,6 +26,7 @@ type fakeAgentClient struct {
 	mu                 sync.Mutex
 	historyTurns       []*agentv1.SessionTurn
 	lastAfterSeq       int64
+	inspectLocksFn     func(ctx context.Context, req *agentv1.InspectAgentLocksRequest) (*agentv1.InspectAgentLocksResponse, error)
 	streamFn           func(ctx context.Context, req *agentv1.AddAndGenerateTurnStreamRequest) (agentv1.AgentService_AddAndGenerateTurnStreamClient, error)
 	cancelFn           func(ctx context.Context, req *agentv1.CancelTurnRequest) (*agentv1.CancelTurnResponse, error)
 	listScratchpadsFn  func(ctx context.Context, req *agentv1.ListScratchpadsRequest) (*agentv1.ListScratchpadsResponse, error)
@@ -40,6 +41,13 @@ func (f *fakeAgentClient) ListAgents(ctx context.Context, in *agentv1.ListAgents
 
 func (f *fakeAgentClient) InspectAgent(ctx context.Context, in *agentv1.InspectAgentRequest, opts ...grpc.CallOption) (*agentv1.InspectAgentResponse, error) {
 	return &agentv1.InspectAgentResponse{RuntimeJsonValid: true, SessionTurnCount: int32(len(f.historyTurns))}, nil
+}
+
+func (f *fakeAgentClient) InspectAgentLocks(ctx context.Context, in *agentv1.InspectAgentLocksRequest, opts ...grpc.CallOption) (*agentv1.InspectAgentLocksResponse, error) {
+	if f.inspectLocksFn != nil {
+		return f.inspectLocksFn(ctx, in)
+	}
+	return &agentv1.InspectAgentLocksResponse{}, nil
 }
 
 func (f *fakeAgentClient) ReadSession(ctx context.Context, in *agentv1.ReadSessionRequest, opts ...grpc.CallOption) (*agentv1.ReadSessionResponse, error) {

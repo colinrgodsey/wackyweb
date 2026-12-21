@@ -237,6 +237,8 @@ def capture_view(
     open_scratchpad: bool,
     open_sidebar_phone: bool,
     standalone: bool,
+    reduced_motion: bool,
+    busy_agents: list[str],
     check_pwa: bool,
     user_data_dir: Path,
 ) -> tuple[list[str], dict[str, Any]]:
@@ -281,11 +283,13 @@ def capture_view(
                 "mobile": mobile,
             },
         )
+        emulated_features: list[dict[str, str]] = []
         if standalone:
-            cdp.call(
-                "Emulation.setEmulatedMedia",
-                {"features": [{"name": "display-mode", "value": "standalone"}]},
-            )
+            emulated_features.append({"name": "display-mode", "value": "standalone"})
+        if reduced_motion:
+            emulated_features.append({"name": "prefers-reduced-motion", "value": "reduce"})
+        if emulated_features:
+            cdp.call("Emulation.setEmulatedMedia", {"features": emulated_features})
 
         cdp.call("Page.navigate", {"url": url})
         wait_js(
@@ -376,6 +380,19 @@ def capture_view(
             )
             time.sleep(0.25)
 
+        for busy_id in busy_agents:
+            wait_js(
+                cdp,
+                f"!!document.querySelector('.agent-row[data-agent-id=\"' + {json.dumps(busy_id)} + '\"] .status-dot.busy')",
+                timeout=10.0,
+            )
+        if agent and agent in busy_agents:
+            wait_js(
+                cdp,
+                "!!document.getElementById('typing-indicator')",
+                timeout=10.0,
+            )
+
         pwa_info: dict[str, Any] = {}
         if check_pwa:
             wait_js(
@@ -463,6 +480,12 @@ def main() -> int:
     parser.add_argument("--open-scratchpad", action="store_true", help="Open the right Scratchpad panel on desktop")
     parser.add_argument("--open-sidebar-phone", action="store_true", help="Open the left sidebar drawer on phone")
     parser.add_argument("--standalone", action="store_true", help="Emulate display-mode: standalone (PWA mode)")
+    parser.add_argument("--reduced-motion", action="store_true", help="Emulate prefers-reduced-motion: reduce")
+    parser.add_argument(
+        "--busy-agent",
+        default="",
+        help="Comma-separated agent IDs to hold a real live session.lock for during capture (uses temp workspace copy)",
+    )
     parser.add_argument("--check-pwa", action="store_true", help="Verify service worker, manifest, shell cache, and push config")
     parser.add_argument("--vapid-subject", default=None, help="VAPID subject URI (mailto: or https://) to enable Web Push during capture")
     parser.add_argument("--desktop-only", action="store_true", help="Capture only the desktop view (1440x900)")
@@ -489,6 +512,7 @@ def main() -> int:
         raise SystemExit(f"workspace missing WACKYPUB_ROOT: {ws_path}")
 
     pins = [p.strip() for p in args.pin.split(",") if p.strip()]
+    busy_agents = [b.strip() for b in args.busy_agent.split(",") if b.strip()]
     ext_links: list[dict[str, str]] = []
     if args.external_links_json:
         ext_links = json.loads(args.external_links_json)
@@ -497,11 +521,22 @@ def main() -> int:
 
     tmp_root = Path(tempfile.mkdtemp(prefix="wacky-web-shots-"))
     server_proc: subprocess.Popen[bytes] | None = None
+    lock_holder: subprocess.Popen[bytes] | None = None
     try:
         effective_ws = ws_path
-        if any((parent / "WACKYPUB_ROOT").exists() for parent in ws_path.parents):
+        if busy_agents or any((parent / "WACKYPUB_ROOT").exists() for parent in ws_path.parents):
             effective_ws = tmp_root / "ws"
             shutil.copytree(ws_path, effective_ws)
+        if busy_agents:
+            lock_holder = subprocess.Popen(["sleep", "120"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            held_since = time.time() - 125.0
+            for b_id in busy_agents:
+                b_dir = effective_ws / b_id
+                if not b_dir.is_dir():
+                    raise SystemExit(f"--busy-agent {b_id!r} not found in workspace {effective_ws}")
+                lock_file = b_dir / "session.lock"
+                lock_file.write_text(f"{lock_holder.pid}\n", encoding="utf-8")
+                os.utime(lock_file, (held_since, held_since))
 
         token = secrets.token_urlsafe(33)
         token_file = tmp_root / "token"
@@ -559,6 +594,8 @@ def main() -> int:
                 open_scratchpad=args.open_scratchpad,
                 open_sidebar_phone=False,
                 standalone=args.standalone,
+                reduced_motion=args.reduced_motion,
+                busy_agents=busy_agents,
                 check_pwa=args.check_pwa,
                 user_data_dir=tmp_root / "chrome-desktop",
             )
@@ -583,6 +620,8 @@ def main() -> int:
                 open_scratchpad=False,
                 open_sidebar_phone=args.open_sidebar_phone,
                 standalone=args.standalone,
+                reduced_motion=args.reduced_motion,
+                busy_agents=busy_agents,
                 check_pwa=args.check_pwa,
                 user_data_dir=tmp_root / "chrome-phone",
             )
@@ -597,6 +636,12 @@ def main() -> int:
             return 1
         return 0
     finally:
+        if lock_holder is not None:
+            lock_holder.terminate()
+            try:
+                lock_holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                lock_holder.kill()
         if server_proc is not None:
             server_proc.terminate()
             try:

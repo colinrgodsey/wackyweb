@@ -6,11 +6,19 @@ const $ = (sel) => document.querySelector(sel);
 
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
 const SCRATCHPAD_PAGE_LINES = 200;
+const BUSY_POLL_MS = 3000;
 const MOBILE_QUERY = "(max-width: 860px)";
 const PINNED_STORAGE_KEY = "wacky_web_pinned_agents";
 const PUSH_ENDPOINT_KEY = "wacky_web_push_endpoint";
 
 let agentsCache = [];
+let busyAgents = {};
+let busyPollTimer = null;
+let busyPollInFlight = false;
+let isLoggedIn = false;
+let localStreamAgent = null;
+let localStreamHasText = false;
+let localStreamSince = "";
 let pinnedAgents = loadPinnedAgents();
 let currentAgent = null;
 let lastSeq = 0;
@@ -103,6 +111,13 @@ function showLoading(msg) {
 
 function showLogin() {
   if (streamAbort) streamAbort.abort();
+  isLoggedIn = false;
+  stopBusyPolling();
+  busyAgents = {};
+  localStreamAgent = null;
+  localStreamHasText = false;
+  localStreamSince = "";
+  updateBusyUI();
   $("#loading").hidden = true;
   $("#app").hidden = true;
   $("#login").hidden = false;
@@ -134,6 +149,7 @@ async function loadAgents() {
   agentsCache = await res.json();
   showApp();
   renderAgents(agentsCache);
+  startBusyPolling();
   loadExternalLinks();
   initNotifications();
 
@@ -210,6 +226,178 @@ function makePinIcon(pinned) {
   return svg;
 }
 
+function isAgentBusy(id) {
+  if (!id) return false;
+  return Object.prototype.hasOwnProperty.call(busyAgents, id) || localStreamAgent === id;
+}
+
+function busySinceFor(id) {
+  if (Object.prototype.hasOwnProperty.call(busyAgents, id) && busyAgents[id] && busyAgents[id].since) {
+    return busyAgents[id].since;
+  }
+  if (localStreamAgent === id && localStreamSince) {
+    return localStreamSince;
+  }
+  return "";
+}
+
+function formatBusyTooltip(sinceISO) {
+  if (!sinceISO) return "Busy";
+  const ts = Date.parse(sinceISO);
+  if (!Number.isFinite(ts)) return "Busy";
+  const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (secs < 5) return "Busy";
+  if (secs < 60) return "Busy for " + secs + "s";
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return "Busy for " + mins + "m";
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return "Busy for " + hrs + "h" + (rem > 0 ? " " + rem + "m" : "");
+}
+
+function applyRowBusyState(row, agentInfo) {
+  const id = row.dataset.agentId;
+  const dot = row.querySelector(".status-dot");
+  const busy = isAgentBusy(id);
+  const configured = !!(agentInfo && agentInfo.runtimeValid);
+  if (dot) {
+    dot.classList.toggle("ok", configured);
+    dot.classList.toggle("busy", busy);
+  }
+  if (busy) {
+    const tip = formatBusyTooltip(busySinceFor(id));
+    row.title = tip;
+    if (dot) dot.title = tip;
+  } else {
+    row.removeAttribute("title");
+    if (dot) dot.title = configured ? "Runtime configured" : "No runtime.json";
+  }
+}
+
+function isNearTranscriptBottom() {
+  const el = $("#transcript-scroll");
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+}
+
+function shouldShowTypingIndicator() {
+  if (!currentAgent) return false;
+  if (localStreamAgent === currentAgent) {
+    return !localStreamHasText;
+  }
+  return isAgentBusy(currentAgent);
+}
+
+function updateTypingIndicator() {
+  const ul = $("#transcript");
+  if (!ul) return;
+  let el = $("#typing-indicator");
+  if (!shouldShowTypingIndicator()) {
+    if (el) el.remove();
+    return;
+  }
+  const nearBottom = isNearTranscriptBottom();
+  const isNew = !el;
+  if (!el) {
+    el = document.createElement("li");
+    el.id = "typing-indicator";
+    el.className = "turn-model typing-indicator";
+    el.setAttribute("role", "status");
+
+    const wrap = document.createElement("div");
+    wrap.className = "typing-dots";
+    wrap.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < 3; i++) {
+      const d = document.createElement("span");
+      d.className = "typing-dot";
+      wrap.appendChild(d);
+    }
+    const label = document.createElement("span");
+    label.className = "typing-label";
+    label.textContent = "working…";
+    wrap.appendChild(label);
+    el.appendChild(wrap);
+  }
+  el.setAttribute("aria-label", currentAgent + " is working");
+  if (ul.lastElementChild !== el) {
+    ul.appendChild(el);
+  }
+  if (isNew && nearBottom) {
+    scrollTranscriptToBottom();
+  }
+}
+
+function updateBusyUI() {
+  const byId = new Map(agentsCache.map((a) => [a.id, a]));
+  for (const row of document.querySelectorAll("#pinned-list .agent-row, #agent-list .agent-row")) {
+    applyRowBusyState(row, byId.get(row.dataset.agentId));
+  }
+  const topDot = $("#topbar-busy-dot");
+  if (topDot) {
+    const busy = !!(currentAgent && isAgentBusy(currentAgent));
+    const info = currentAgent ? byId.get(currentAgent) : null;
+    topDot.hidden = !busy;
+    topDot.classList.toggle("ok", !!(info && info.runtimeValid));
+    topDot.classList.toggle("busy", busy);
+    if (busy) {
+      topDot.title = formatBusyTooltip(busySinceFor(currentAgent));
+    } else {
+      topDot.removeAttribute("title");
+    }
+  }
+  updateTypingIndicator();
+}
+
+async function pollBusy() {
+  if (!isLoggedIn || document.hidden || busyPollInFlight) return;
+  busyPollInFlight = true;
+  try {
+    const res = await fetch("/api/agents/busy", { credentials: "same-origin" });
+    if (res.status === 401) {
+      showLogin();
+      return;
+    }
+    if (!res.ok) return;
+    const data = await res.json();
+    const nextBusy = data && data.busy && typeof data.busy === "object" ? data.busy : {};
+    const watched = currentAgent;
+    const prevServerBusy = !!(watched && Object.prototype.hasOwnProperty.call(busyAgents, watched));
+    const nextServerBusy = !!(watched && Object.prototype.hasOwnProperty.call(nextBusy, watched));
+    busyAgents = nextBusy;
+    updateBusyUI();
+    if (watched && localStreamAgent !== watched && prevServerBusy !== nextServerBusy) {
+      await syncHistory(watched, false);
+    }
+  } catch {
+    // Transient network error: keep current UI state until next poll.
+  } finally {
+    busyPollInFlight = false;
+  }
+}
+
+function stopBusyPolling() {
+  if (busyPollTimer !== null) {
+    clearInterval(busyPollTimer);
+    busyPollTimer = null;
+  }
+}
+
+function startBusyPolling() {
+  isLoggedIn = true;
+  stopBusyPolling();
+  if (document.hidden) return;
+  pollBusy();
+  busyPollTimer = setInterval(pollBusy, BUSY_POLL_MS);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopBusyPolling();
+  } else if (isLoggedIn) {
+    startBusyPolling();
+  }
+});
+
 function buildAgentRow(a) {
   const pinned = pinnedAgents.has(a.id);
   const li = document.createElement("li");
@@ -252,6 +440,7 @@ function buildAgentRow(a) {
 
   li.appendChild(btn);
   li.appendChild(pinBtn);
+  applyRowBusyState(li, a);
   return li;
 }
 
@@ -289,6 +478,9 @@ function highlightActiveAgent() {
 
 async function openAgent(id) {
   if (streamAbort) streamAbort.abort();
+  localStreamAgent = null;
+  localStreamHasText = false;
+  localStreamSince = "";
   currentAgent = id;
   lastSeq = 0;
   loadedTurns = [];
@@ -308,12 +500,14 @@ async function openAgent(id) {
   $("#transcript").replaceChildren();
   $("#send-error").hidden = true;
   setSending(false);
+  updateBusyUI();
   resizeComposer();
 
   if (scratchpadOpen) {
     loadScratchpads();
   }
   await syncHistory(id, false);
+  updateBusyUI();
 }
 
 async function syncHistory(id, replaceOptimistic) {
@@ -625,6 +819,7 @@ function renderTranscriptItems(turns, appendOnly) {
     }
   }
   closeModelBlock();
+  updateTypingIndicator();
 }
 
 function appendUserBubble(text, optimistic) {
@@ -828,7 +1023,11 @@ $("#send-form").addEventListener("submit", async (e) => {
   const modelTurn = appendStreamingModelTurn();
   const liveTools = [];
   let streamText = "";
+  localStreamAgent = agentId;
+  localStreamHasText = false;
+  localStreamSince = new Date().toISOString();
   setSending(true);
+  updateBusyUI();
 
   const rerenderLiveTools = () => {
     modelTurn.activity.replaceChildren();
@@ -866,6 +1065,10 @@ $("#send-form").addEventListener("submit", async (e) => {
       switch (ev.type) {
         case "text":
           streamText += ev.text;
+          if (ev.text && !localStreamHasText) {
+            localStreamHasText = true;
+            updateTypingIndicator();
+          }
           renderProse(modelTurn.prose, streamText);
           break;
         case "tool_call":
@@ -936,11 +1139,16 @@ $("#send-form").addEventListener("submit", async (e) => {
   } finally {
     if (streamAbort === ac) {
       streamAbort = null;
+      localStreamAgent = null;
+      localStreamHasText = false;
+      localStreamSince = "";
       setSending(false);
+      updateBusyUI();
     }
     if (sawDone && currentAgent === agentId) {
       await syncHistory(agentId, true);
     }
+    pollBusy();
   }
 });
 
@@ -1336,6 +1544,8 @@ $("#login-form").addEventListener("submit", async (e) => {
 });
 
 $("#logout").addEventListener("click", async () => {
+  isLoggedIn = false;
+  stopBusyPolling();
   await fetch("/logout", { method: "POST", credentials: "same-origin" });
   location.reload();
 });

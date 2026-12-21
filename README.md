@@ -115,6 +115,7 @@ Example Kubernetes manifests (Secret template, PVC, non-root read-only Deploymen
 | `POST /login` | None | Constant-time token check, per-IP + global rate limit, sets `HttpOnly` + `SameSite=Strict` (`Secure` on HTTPS) cookie. |
 | `POST /logout` | None | Revokes session and clears cookie. |
 | `GET /api/agents` | Session | `ListAgents` + bounded parallel `InspectAgent`. |
+| `GET /api/agents/busy` | Session | Cached (~1.5s) `InspectAgentLocks` busy state (`{busy: {agent: {since}}}`; no PIDs or commands). |
 | `GET /api/links` | Session | Configured `external_links`. |
 | `GET /api/push/config` | Session | Push enablement status and public VAPID key (never private key). |
 | `POST /api/push/subscribe` | Session | Registers a device's Web Push subscription (`p256dh`, `auth`, label). |

@@ -16,6 +16,7 @@ import (
 type AgentClient interface {
 	ListAgents(ctx context.Context, in *agentv1.ListAgentsRequest, opts ...grpc.CallOption) (*agentv1.ListAgentsResponse, error)
 	InspectAgent(ctx context.Context, in *agentv1.InspectAgentRequest, opts ...grpc.CallOption) (*agentv1.InspectAgentResponse, error)
+	InspectAgentLocks(ctx context.Context, in *agentv1.InspectAgentLocksRequest, opts ...grpc.CallOption) (*agentv1.InspectAgentLocksResponse, error)
 	ReadSession(ctx context.Context, in *agentv1.ReadSessionRequest, opts ...grpc.CallOption) (*agentv1.ReadSessionResponse, error)
 	AddAndGenerateTurnStream(ctx context.Context, in *agentv1.AddAndGenerateTurnStreamRequest, opts ...grpc.CallOption) (agentv1.AgentService_AddAndGenerateTurnStreamClient, error)
 	CancelTurn(ctx context.Context, in *agentv1.CancelTurnRequest, opts ...grpc.CallOption) (*agentv1.CancelTurnResponse, error)
