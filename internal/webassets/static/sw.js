@@ -2,7 +2,7 @@
 // notifications. Never caches /api/* responses, /login, /logout, or session data.
 "use strict";
 
-const CACHE_NAME = "wackyweb-shell-v1";
+const CACHE_NAME = "wackyweb-shell-__BUILD_HASH__";
 const SHELL_PATHS = [
   "/",
   "/style.css",
@@ -17,7 +17,21 @@ const SHELL_SET = new Set(SHELL_PATHS);
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_PATHS)).then(() => self.skipWaiting())
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        Promise.all(
+          SHELL_PATHS.map((path) =>
+            fetch(new Request(path, { cache: "reload" })).then((res) => {
+              if (!res.ok) {
+                throw new Error("Failed to precache " + path + " (" + res.status + ")");
+              }
+              return cache.put(path, res);
+            })
+          )
+        )
+      )
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -37,12 +51,13 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache API calls, auth endpoints, health probes, or session data.
+  // Never cache API calls, auth endpoints, health probes, the service worker itself, or session data.
   if (
     url.pathname.startsWith("/api/") ||
     url.pathname === "/login" ||
     url.pathname === "/logout" ||
-    url.pathname === "/healthz"
+    url.pathname === "/healthz" ||
+    url.pathname === "/sw.js"
   ) {
     return;
   }
@@ -52,7 +67,7 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok && url.pathname === "/") {
+          if (res.ok && (url.pathname === "/" || url.pathname === "/index.html")) {
             const copy = res.clone();
             caches.open(CACHE_NAME).then((c) => c.put("/", copy)).catch(() => {});
           }
@@ -63,22 +78,20 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Known app shell assets: stale-while-revalidate.
-  if (SHELL_SET.has(url.pathname)) {
+  // Known app shell assets (including ?v=<hash> cache-busted requests): network first
+  // with offline fallback so deploys take effect immediately instead of serving stale JS/CSS.
+  const cacheKey = url.pathname === "/index.html" ? "/" : url.pathname;
+  if (SHELL_SET.has(cacheKey)) {
     event.respondWith(
-      caches.open(CACHE_NAME).then((cache) =>
-        cache.match(url.pathname).then((cached) => {
-          const networkFetch = fetch(req)
-            .then((res) => {
-              if (res.ok) {
-                cache.put(url.pathname, res.clone()).catch(() => {});
-              }
-              return res;
-            })
-            .catch(() => cached);
-          return cached || networkFetch;
+      fetch(req)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(cacheKey, copy)).catch(() => {});
+          }
+          return res;
         })
-      )
+        .catch(() => caches.match(cacheKey))
     );
   }
 });

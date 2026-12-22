@@ -4,6 +4,7 @@ FROM golang:1.26.12-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
+ARG BUILD_COMMIT=""
 ARG WACKYPUB_COMMIT=d8aed561694aa2968bdddf43274355ff7d9cfbe8
 
 WORKDIR /src
@@ -15,7 +16,7 @@ COPY . .
 
 # Build wackyweb as a static binary for the target platform.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/wackyweb .
+    go build -trimpath -ldflags="-s -w -X github.com/colinrgodsey/wackyweb/internal/webassets.BuildVersion=${BUILD_COMMIT}" -o /out/wackyweb .
 
 # Build the pinned wackypub CLI binary from its own go.mod/go.sum (used for tcp-bridge
 # remote mode and local stdio-serve).

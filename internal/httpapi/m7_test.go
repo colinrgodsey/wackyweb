@@ -25,6 +25,7 @@ import (
 
 	"github.com/colinrgodsey/wackyweb/internal/auth"
 	"github.com/colinrgodsey/wackyweb/internal/push"
+	"github.com/colinrgodsey/wackyweb/internal/webassets"
 )
 
 func TestManifestAndServiceWorkerAndCSP(t *testing.T) {
@@ -77,6 +78,10 @@ func TestManifestAndServiceWorkerAndCSP(t *testing.T) {
 	swBody := string(swBytes)
 	if !strings.Contains(swBody, `!u.startsWith("//")`) {
 		t.Fatalf("sw.js must reject protocol-relative URLs (//...)")
+	}
+	wantCache := `const CACHE_NAME = "wackyweb-shell-` + webassets.BuildHash() + `";`
+	if !strings.Contains(swBody, wantCache) {
+		t.Fatalf("sw.js missing build-tied cache name %q", wantCache)
 	}
 
 	for _, iconPath := range []string{"/icons/icon-192.png", "/icons/icon-512.png", "/icons/icon-512-maskable.png", "/icons/apple-touch-icon.png"} {
