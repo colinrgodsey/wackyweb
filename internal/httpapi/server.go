@@ -52,6 +52,7 @@ type Server struct {
 	sessions       *auth.Sessions
 	limiter        *auth.LoginLimiter
 	busy           busyCache
+	watches        watchTracker
 	spTextCache    scratchpadTextCache
 	mux            *http.ServeMux
 }
@@ -141,6 +142,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/agents", s.requireSession(s.handleAgents))
 	s.mux.HandleFunc("GET /api/agents/busy", s.requireSession(s.handleAgentsBusy))
 	s.mux.HandleFunc("GET /api/agents/{id}/history", s.requireSession(s.handleHistory))
+	s.mux.HandleFunc("GET /api/agents/{id}/watch", s.requireSession(s.handleWatchSession))
 	s.mux.HandleFunc("POST /api/agents/{id}/turns", s.requireSession(s.handleSendTurn))
 	s.mux.HandleFunc("POST /api/agents/{id}/cancel", s.requireSession(s.handleCancelTurn))
 	s.mux.HandleFunc("GET /api/agents/{id}/scratchpads", s.requireSession(s.handleListScratchpads))

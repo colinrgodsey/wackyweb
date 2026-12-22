@@ -27,7 +27,17 @@ let scratchpadTextCache = new Map();
 let currentAgent = null;
 let lastSeq = 0;
 let loadedTurns = [];
+let seenSeqs = new Set();
+let historyGen = 0;
+let tailModelState = null;
 let streamAbort = null;
+let activeLocalTurn = null;
+let watchAbort = null;
+let watchReconnectTimer = null;
+let watchReconnectAttempt = 0;
+let watchTurnActive = false;
+let watchStreamHasText = false;
+let liveWatchTurn = null;
 let scratchpadOpen = false;
 let currentScratchpadEntry = null;
 let scratchpadOffset = 0;
@@ -115,6 +125,8 @@ function showLoading(msg) {
 
 function showLogin() {
   if (streamAbort) streamAbort.abort();
+  stopSessionWatch();
+  clearLiveWatchTurn();
   isLoggedIn = false;
   stopBusyPolling();
   busyAgents = {};
@@ -124,6 +136,9 @@ function showLogin() {
   localStreamAgent = null;
   localStreamHasText = false;
   localStreamSince = "";
+  activeLocalTurn = null;
+  watchTurnActive = false;
+  watchStreamHasText = false;
   updateBusyUI();
   $("#loading").hidden = true;
   $("#app").hidden = true;
@@ -292,7 +307,10 @@ function shouldShowTypingIndicator() {
   if (localStreamAgent === currentAgent) {
     return !localStreamHasText;
   }
-  return isAgentBusy(currentAgent);
+  if (watchStreamHasText) {
+    return false;
+  }
+  return watchTurnActive || isAgentBusy(currentAgent);
 }
 
 function updateTypingIndicator() {
@@ -371,10 +389,12 @@ async function pollBusy() {
     const prevServerBusy = !!(watched && Object.prototype.hasOwnProperty.call(busyAgents, watched));
     const nextServerBusy = !!(watched && Object.prototype.hasOwnProperty.call(nextBusy, watched));
     busyAgents = nextBusy;
-    updateBusyUI();
-    if (watched && localStreamAgent !== watched && prevServerBusy !== nextServerBusy) {
-      await syncHistory(watched, false);
+    if (watched && prevServerBusy && !nextServerBusy) {
+      // Lock released: clear any lingering in-flight watch typing state (e.g. cancelled/errored external turn).
+      watchTurnActive = false;
+      clearLiveWatchTurn();
     }
+    updateBusyUI();
   } catch {
     // Transient network error: keep current UI state until next poll.
   } finally {
@@ -400,9 +420,17 @@ function startBusyPolling() {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     stopBusyPolling();
+    stopSessionWatch();
   } else if (isLoggedIn) {
     startBusyPolling();
+    if (currentAgent) {
+      startSessionWatch(currentAgent);
+    }
   }
+});
+
+window.addEventListener("pagehide", () => {
+  stopSessionWatch();
 });
 
 function buildAgentRow(a) {
@@ -485,12 +513,21 @@ function highlightActiveAgent() {
 
 async function openAgent(id) {
   if (streamAbort) streamAbort.abort();
+  stopSessionWatch();
+  clearLiveWatchTurn();
+  historyGen++;
+  const gen = historyGen;
   localStreamAgent = null;
   localStreamHasText = false;
   localStreamSince = "";
+  activeLocalTurn = null;
+  watchTurnActive = false;
+  watchStreamHasText = false;
   currentAgent = id;
   lastSeq = 0;
   loadedTurns = [];
+  seenSeqs = new Set();
+  tailModelState = null;
   currentScratchpadEntry = null;
   highlightActiveAgent();
   if (isMobile()) setMobileSidebar(false);
@@ -514,19 +551,23 @@ async function openAgent(id) {
     loadScratchpads();
   }
   await syncHistory(id, false);
+  if (currentAgent !== id || historyGen !== gen) return;
   updateBusyUI();
+  startSessionWatch(id);
 }
 
-async function syncHistory(id, replaceOptimistic) {
-  const qs = lastSeq > 0 ? "?after_seq=" + encodeURIComponent(String(lastSeq)) : "";
+async function syncHistory(id, replaceOptimistic, fullReset = false) {
+  const gen = historyGen;
+  const cursor = fullReset ? 0 : lastSeq;
+  const qs = cursor > 0 ? "?after_seq=" + encodeURIComponent(String(cursor)) : "";
   let res;
   try {
     res = await fetch("/api/agents/" + encodeURIComponent(id) + "/history" + qs, { credentials: "same-origin" });
   } catch (err) {
-    if (currentAgent === id && !replaceOptimistic) appendNote("Could not load history: " + err.message);
+    if (currentAgent === id && historyGen === gen && !replaceOptimistic) appendNote("Could not load history: " + err.message);
     return;
   }
-  if (currentAgent !== id) return;
+  if (currentAgent !== id || historyGen !== gen) return;
   if (res.status === 401) {
     showLogin();
     return;
@@ -536,27 +577,324 @@ async function syncHistory(id, replaceOptimistic) {
     return;
   }
   const turns = await res.json();
-  if (currentAgent !== id) return;
-  if (replaceOptimistic && turns.length > 0) {
+  if (currentAgent !== id || historyGen !== gen) return;
+  if (replaceOptimistic) {
     for (const el of $("#transcript").querySelectorAll('[data-optimistic="1"]')) {
       el.remove();
     }
   }
+  if (fullReset) {
+    clearLiveWatchTurn();
+    loadedTurns = [];
+    seenSeqs = new Set();
+    lastSeq = 0;
+    tailModelState = null;
+    for (const turn of turns) {
+      loadedTurns.push(turn);
+      if (typeof turn.seq === "number" && turn.seq > 0) {
+        seenSeqs.add(turn.seq);
+        if (turn.seq > lastSeq) lastSeq = turn.seq;
+      }
+    }
+    renderTranscriptItems(loadedTurns, false);
+    scrollTranscriptToBottom();
+    return;
+  }
   if (turns.length === 0) return;
 
-  const isIncremental = loadedTurns.length > 0;
+  const added = appendDurableTurns(turns);
+  if (added > 0) {
+    scrollTranscriptToBottom();
+  }
+}
+
+function appendDurableTurns(turns) {
+  const fresh = [];
   for (const turn of turns) {
+    if (!turn) continue;
+    if (typeof turn.seq === "number" && turn.seq > 0) {
+      if (seenSeqs.has(turn.seq)) continue;
+      seenSeqs.add(turn.seq);
+      if (turn.seq > lastSeq) lastSeq = turn.seq;
+    }
     loadedTurns.push(turn);
-    if (typeof turn.seq === "number" && turn.seq > lastSeq) {
-      lastSeq = turn.seq;
+    fresh.push(turn);
+  }
+  if (fresh.length === 0) return 0;
+  const isIncremental = loadedTurns.length > fresh.length;
+  renderTranscriptItems(isIncremental ? fresh : loadedTurns, isIncremental);
+  return fresh.length;
+}
+
+function firstTrailingEphemeral() {
+  const ul = $("#transcript");
+  if (!ul) return null;
+  return ul.querySelector(':scope > li[data-optimistic="1"], :scope > li[data-live-watch="1"], :scope > #typing-indicator');
+}
+
+function insertTranscriptNode(node) {
+  const ul = $("#transcript");
+  const anchor = firstTrailingEphemeral();
+  if (anchor) {
+    ul.insertBefore(node, anchor);
+  } else {
+    ul.appendChild(node);
+  }
+}
+
+function stopSessionWatch() {
+  if (watchReconnectTimer !== null) {
+    clearTimeout(watchReconnectTimer);
+    watchReconnectTimer = null;
+  }
+  if (watchAbort) {
+    watchAbort.abort();
+    watchAbort = null;
+  }
+}
+
+function clearLiveWatchTurn() {
+  if (liveWatchTurn && liveWatchTurn.li) {
+    liveWatchTurn.li.remove();
+  }
+  liveWatchTurn = null;
+  watchStreamHasText = false;
+}
+
+function ensureLiveWatchTurn() {
+  if (liveWatchTurn && liveWatchTurn.li && liveWatchTurn.li.isConnected) {
+    return liveWatchTurn;
+  }
+  const li = document.createElement("li");
+  li.className = "turn-model";
+  li.dataset.liveWatch = "1";
+  const activity = document.createElement("div");
+  activity.className = "turn-activity";
+  const prose = document.createElement("div");
+  prose.className = "prose";
+  li.appendChild(activity);
+  li.appendChild(prose);
+  const ul = $("#transcript");
+  const typing = $("#typing-indicator");
+  if (typing && typing.parentNode === ul) {
+    ul.insertBefore(li, typing);
+  } else {
+    ul.appendChild(li);
+  }
+  liveWatchTurn = { li, activity, prose, tools: [], streamText: "" };
+  return liveWatchTurn;
+}
+
+function rerenderLiveWatchTools(lt) {
+  lt.activity.replaceChildren();
+  if (lt.tools.length > 0) {
+    lt.activity.appendChild(makeToolRunElement(lt.tools));
+  }
+}
+
+function scheduleWatchReconnect(agentId, gen) {
+  if (watchReconnectTimer !== null) {
+    clearTimeout(watchReconnectTimer);
+    watchReconnectTimer = null;
+  }
+  if (!isLoggedIn || document.hidden || currentAgent !== agentId || historyGen !== gen) return;
+  const delay = Math.min(500 * Math.pow(2, watchReconnectAttempt), 5000);
+  watchReconnectAttempt++;
+  watchReconnectTimer = setTimeout(() => {
+    watchReconnectTimer = null;
+    if (isLoggedIn && !document.hidden && currentAgent === agentId && historyGen === gen) {
+      startSessionWatch(agentId);
+    }
+  }, delay);
+}
+
+async function startSessionWatch(agentId) {
+  stopSessionWatch();
+  if (!isLoggedIn || !agentId || currentAgent !== agentId || document.hidden) return;
+  const gen = historyGen;
+  const ac = new AbortController();
+  watchAbort = ac;
+
+  const qs =
+    lastSeq > 0
+      ? "since_seq=" + encodeURIComponent(String(lastSeq))
+      : loadedTurns.length > 0
+        ? "live_only=1"
+        : "since_seq=0";
+  const url = "/api/agents/" + encodeURIComponent(agentId) + "/watch?" + qs;
+
+  try {
+    const res = await fetch(url, {
+      credentials: "same-origin",
+      signal: ac.signal,
+    });
+    if (ac.signal.aborted || currentAgent !== agentId || historyGen !== gen) return;
+    if (res.status === 401) {
+      showLogin();
+      return;
+    }
+    if (!res.ok || !res.body) {
+      scheduleWatchReconnect(agentId, gen);
+      return;
+    }
+    watchReconnectAttempt = 0;
+    await readEvents(res.body, (ev) => {
+      handleWatchEvent(agentId, gen, ev);
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+  } finally {
+    if (watchAbort === ac) {
+      watchAbort = null;
     }
   }
-  if (isIncremental) {
-    renderTranscriptItems(turns, true);
-  } else {
-    renderTranscriptItems(loadedTurns, false);
+  if (!ac.signal.aborted && currentAgent === agentId && historyGen === gen && !document.hidden) {
+    scheduleWatchReconnect(agentId, gen);
   }
-  scrollTranscriptToBottom();
+}
+
+async function handleWatchResync(agentId, gen) {
+  if (currentAgent !== agentId || historyGen !== gen) return;
+  stopSessionWatch();
+  await syncHistory(agentId, false, true);
+  if (currentAgent !== agentId || historyGen !== gen) return;
+  startSessionWatch(agentId);
+}
+
+function handleWatchEvent(agentId, gen, ev) {
+  if (!ev || currentAgent !== agentId || historyGen !== gen) return;
+  const nearBottom = isNearTranscriptBottom();
+  const isLocal = localStreamAgent === agentId;
+
+  switch (ev.type) {
+    case "resync":
+      handleWatchResync(agentId, gen);
+      return;
+    case "turn": {
+      const turn = ev.turn;
+      if (!turn) return;
+      const parts = Array.isArray(turn.parts) ? turn.parts : [];
+      const isToolResultOnly = parts.length > 0 && parts.every((p) => p.type === "tool_result");
+      const hasToolCall = parts.some((p) => p.type === "tool_call");
+
+      if (turn.role === "user" && !isToolResultOnly) {
+        for (const el of $("#transcript").querySelectorAll('li.turn-user[data-optimistic="1"]')) {
+          el.remove();
+        }
+        watchTurnActive = true;
+        pollBusy();
+      } else if (turn.role === "model") {
+        clearLiveWatchTurn();
+        if (isLocal && activeLocalTurn) {
+          activeLocalTurn.liveTools.length = 0;
+          activeLocalTurn.activity.replaceChildren();
+          activeLocalTurn.streamText = "";
+          activeLocalTurn.prose.replaceChildren();
+          localStreamHasText = false;
+        }
+        watchTurnActive = hasToolCall;
+        if (!hasToolCall) {
+          watchStreamHasText = false;
+        }
+      }
+
+      const added = appendDurableTurns([turn]);
+      if (added > 0 && nearBottom) {
+        scrollTranscriptToBottom();
+      }
+      updateBusyUI();
+      break;
+    }
+    case "token_delta":
+      if (isLocal || !ev.text) return;
+      watchTurnActive = true;
+      {
+        const lt = ensureLiveWatchTurn();
+        lt.streamText += ev.text;
+        if (!watchStreamHasText) {
+          watchStreamHasText = true;
+          updateTypingIndicator();
+        }
+        renderProse(lt.prose, lt.streamText);
+      }
+      if (nearBottom) scrollTranscriptToBottom();
+      break;
+    case "tool_call":
+      if (isLocal) return;
+      watchTurnActive = true;
+      {
+        const lt = ensureLiveWatchTurn();
+        lt.tools.push({
+          id: ev.callId || "",
+          name: ev.tool || "tool",
+          args: ev.summary || "",
+          result: "",
+          status: "running",
+          hasResult: false,
+        });
+        rerenderLiveWatchTools(lt);
+      }
+      updateTypingIndicator();
+      if (nearBottom) scrollTranscriptToBottom();
+      break;
+    case "tool_update":
+      if (isLocal) return;
+      watchTurnActive = true;
+      {
+        const lt = ensureLiveWatchTurn();
+        let target = ev.callId ? lt.tools.find((t) => t.id === ev.callId) : null;
+        if (!target) {
+          target = lt.tools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
+        }
+        if (target) {
+          target.status = ev.status || "completed";
+          target.result = ev.summary || "";
+          target.hasResult = true;
+        } else {
+          lt.tools.push({
+            id: ev.callId || "",
+            name: ev.tool || "tool",
+            args: "",
+            result: ev.summary || "",
+            status: ev.status || "completed",
+            hasResult: true,
+          });
+        }
+        rerenderLiveWatchTools(lt);
+      }
+      updateTypingIndicator();
+      if (nearBottom) scrollTranscriptToBottom();
+      break;
+    case "progress":
+      watchTurnActive = true;
+      updateTypingIndicator();
+      break;
+    case "compaction":
+      if (typeof ev.seq === "number" && ev.seq > lastSeq) {
+        lastSeq = ev.seq;
+      }
+      if (ev.compaction && ev.compaction.turn) {
+        appendDurableTurns([ev.compaction.turn]);
+      } else {
+        const count = ev.compaction && ev.compaction.compactedTurns ? ev.compaction.compactedTurns : 0;
+        const msg =
+          ev.compaction && ev.compaction.summary
+            ? ev.compaction.summary
+            : count > 0
+              ? "Session compacted (" + count + " turns summarized)."
+              : "Session compacted.";
+        appendNote(msg);
+      }
+      if (nearBottom) scrollTranscriptToBottom();
+      break;
+    case "usage":
+      if (typeof ev.seq === "number" && ev.seq > lastSeq) {
+        lastSeq = ev.seq;
+      }
+      break;
+    default:
+      break;
+  }
 }
 
 function scrollTranscriptToBottom() {
@@ -689,26 +1027,44 @@ function previewLine(s) {
 
 // Groups consecutive model/tool-result turns so each tool call pairs with its result into
 // one row and multi-tool runs fold into "Used N tools" above the agent's prose.
+// Preserves tailModelState across incremental watch updates so a later functionResponse
+// pairs in-place with its preceding functionCall without duplicating rows.
 function renderTranscriptItems(turns, appendOnly) {
   const ul = $("#transcript");
-  if (!appendOnly) ul.replaceChildren();
+  if (!appendOnly) {
+    ul.replaceChildren();
+    tailModelState = null;
+  }
 
-  let modelBlock = null;
-  let pendingTools = [];
-
-  const flushTools = () => {
-    if (pendingTools.length === 0) return;
-    ensureModelBlock();
-    modelBlock.appendChild(makeToolRunElement(pendingTools));
-    pendingTools = [];
-  };
+  let modelBlock = appendOnly && tailModelState && tailModelState.blockEl.isConnected ? tailModelState.blockEl : null;
+  let pendingTools = appendOnly && tailModelState && modelBlock ? tailModelState.pendingTools : [];
+  let toolRunEl = appendOnly && tailModelState && modelBlock && tailModelState.toolRunEl && tailModelState.toolRunEl.isConnected ? tailModelState.toolRunEl : null;
 
   const ensureModelBlock = () => {
     if (!modelBlock) {
       modelBlock = document.createElement("li");
       modelBlock.className = "turn-model";
-      ul.appendChild(modelBlock);
+      insertTranscriptNode(modelBlock);
     }
+  };
+
+  const renderPendingTools = () => {
+    if (pendingTools.length === 0) return;
+    ensureModelBlock();
+    const nextEl = makeToolRunElement(pendingTools);
+    if (toolRunEl && toolRunEl.parentNode === modelBlock) {
+      toolRunEl.replaceWith(nextEl);
+    } else {
+      modelBlock.appendChild(nextEl);
+    }
+    toolRunEl = nextEl;
+  };
+
+  const flushTools = () => {
+    if (pendingTools.length === 0) return;
+    renderPendingTools();
+    pendingTools = [];
+    toolRunEl = null;
   };
 
   const closeModelBlock = () => {
@@ -717,6 +1073,8 @@ function renderTranscriptItems(turns, appendOnly) {
       modelBlock.remove();
     }
     modelBlock = null;
+    toolRunEl = null;
+    tailModelState = null;
   };
 
   const attachToolResult = (part) => {
@@ -733,7 +1091,7 @@ function renderTranscriptItems(turns, appendOnly) {
       match.hasResult = true;
       return;
     }
-    // Orphan result with no preceding call in this batch.
+    // Orphan result with no preceding call in this run.
     pendingTools.push({
       id: part.id || "",
       name: part.name || "tool",
@@ -782,7 +1140,7 @@ function renderTranscriptItems(turns, appendOnly) {
         bubble.textContent = turn.text;
         li.appendChild(bubble);
       }
-      if (li.childElementCount > 0) ul.appendChild(li);
+      if (li.childElementCount > 0) insertTranscriptNode(li);
       continue;
     }
 
@@ -825,7 +1183,14 @@ function renderTranscriptItems(turns, appendOnly) {
       modelBlock.appendChild(prose);
     }
   }
-  closeModelBlock();
+  if (pendingTools.length > 0) {
+    renderPendingTools();
+  }
+  if (modelBlock && modelBlock.childElementCount === 0) {
+    modelBlock.remove();
+    modelBlock = null;
+  }
+  tailModelState = modelBlock ? { blockEl: modelBlock, pendingTools, toolRunEl } : null;
   updateTypingIndicator();
 }
 
@@ -1615,7 +1980,14 @@ $("#send-form").addEventListener("submit", async (e) => {
   appendUserBubble(message, true);
   const modelTurn = appendStreamingModelTurn();
   const liveTools = [];
-  let streamText = "";
+  const localState = {
+    li: modelTurn.li,
+    activity: modelTurn.activity,
+    prose: modelTurn.prose,
+    liveTools,
+    streamText: "",
+  };
+  activeLocalTurn = localState;
   localStreamAgent = agentId;
   localStreamHasText = false;
   localStreamSince = new Date().toISOString();
@@ -1657,12 +2029,12 @@ $("#send-form").addEventListener("submit", async (e) => {
     await readEvents(res.body, (ev) => {
       switch (ev.type) {
         case "text":
-          streamText += ev.text;
+          localState.streamText += ev.text;
           if (ev.text && !localStreamHasText) {
             localStreamHasText = true;
             updateTypingIndicator();
           }
-          renderProse(modelTurn.prose, streamText);
+          renderProse(modelTurn.prose, localState.streamText);
           break;
         case "tool_call":
           liveTools.push({
@@ -1735,6 +2107,7 @@ $("#send-form").addEventListener("submit", async (e) => {
       localStreamAgent = null;
       localStreamHasText = false;
       localStreamSince = "";
+      activeLocalTurn = null;
       setSending(false);
       updateBusyUI();
     }
@@ -1821,12 +2194,13 @@ $("#media-file").addEventListener("change", async () => {
         text: data.text,
         parts: [{ type: "attachment", mimeType: data.mimeType }],
       };
+      if (typeof data.seq === "number" && data.seq > 0) {
+        seenSeqs.add(data.seq);
+        if (data.seq > lastSeq) lastSeq = data.seq;
+      }
       loadedTurns.push(attTurn);
       renderTranscriptItems([attTurn], true);
       scrollTranscriptToBottom();
-      if (typeof data.seq === "number" && data.seq > lastSeq) {
-        lastSeq = data.seq;
-      }
     }
   } catch (err) {
     $("#send-error").textContent = "Upload failed: " + err.message;
@@ -2229,6 +2603,7 @@ $("#login-form").addEventListener("submit", async (e) => {
 $("#logout").addEventListener("click", async () => {
   isLoggedIn = false;
   stopBusyPolling();
+  stopSessionWatch();
   await fetch("/logout", { method: "POST", credentials: "same-origin" });
   location.reload();
 });
