@@ -41,6 +41,8 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: wackyweb:scan
+          build-args: |
+            BUILD_COMMIT=${{ github.sha }}
           cache-from: type=gha
 
       - name: Vulnerability scan (Trivy)
@@ -80,6 +82,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BUILD_COMMIT=${{ github.sha }}
           sbom: true
           provenance: mode=max
           cache-from: type=gha
