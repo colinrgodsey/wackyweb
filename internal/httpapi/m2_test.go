@@ -34,6 +34,7 @@ type fakeAgentClient struct {
 	getScratchpadDataFn func(ctx context.Context, req *agentv1.GetScratchpadDataRequest) (*agentv1.GetScratchpadDataResponse, error)
 	searchScratchpadFn  func(ctx context.Context, req *agentv1.SearchScratchpadRequest) (*agentv1.SearchScratchpadResponse, error)
 	addMediaFn          func(ctx context.Context, req *agentv1.AddMediaRequest) (*agentv1.AddMediaResponse, error)
+	subscribeSessionFn  func(ctx context.Context, req *agentv1.SubscribeSessionRequest) (agentv1.AgentService_SubscribeSessionClient, error)
 }
 
 func (f *fakeAgentClient) ListAgents(ctx context.Context, in *agentv1.ListAgentsRequest, opts ...grpc.CallOption) (*agentv1.ListAgentsResponse, error) {
@@ -96,6 +97,9 @@ func (f *fakeAgentClient) AddMedia(ctx context.Context, in *agentv1.AddMediaRequ
 }
 
 func (f *fakeAgentClient) SubscribeSession(ctx context.Context, in *agentv1.SubscribeSessionRequest, opts ...grpc.CallOption) (agentv1.AgentService_SubscribeSessionClient, error) {
+	if f.subscribeSessionFn != nil {
+		return f.subscribeSessionFn(ctx, in)
+	}
 	return nil, errors.New("not configured in fake")
 }
 
