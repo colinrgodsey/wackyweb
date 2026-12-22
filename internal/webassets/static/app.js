@@ -511,6 +511,31 @@ function highlightActiveAgent() {
   }
 }
 
+function formatAgentMeta(info) {
+  if (!info) return "";
+  const n = info.sessionTurns || 0;
+  return n + " turn" + (n === 1 ? "" : "s") + (info.skills && info.skills.length ? " · " + info.skills.length + " skills" : "");
+}
+
+function updateAgentTurnCount(agentId, count) {
+  if (!agentId || typeof count !== "number" || count < 0) return;
+  const info = agentsCache.find((a) => a.id === agentId);
+  if (info) {
+    info.sessionTurns = count;
+  }
+  for (const row of document.querySelectorAll("#pinned-list .agent-row, #agent-list .agent-row")) {
+    if (row.dataset.agentId === agentId) {
+      const badge = row.querySelector(".agent-turns");
+      if (badge) badge.textContent = String(count);
+    }
+  }
+  if (currentAgent === agentId) {
+    $("#chat-agent-meta").textContent = info
+      ? formatAgentMeta(info)
+      : count + " turn" + (count === 1 ? "" : "s");
+  }
+}
+
 async function openAgent(id) {
   if (streamAbort) streamAbort.abort();
   stopSessionWatch();
@@ -534,9 +559,7 @@ async function openAgent(id) {
 
   const info = agentsCache.find((a) => a.id === id);
   $("#chat-agent-name").textContent = id;
-  $("#chat-agent-meta").textContent = info
-    ? info.sessionTurns + " turn" + (info.sessionTurns === 1 ? "" : "s") + (info.skills && info.skills.length ? " · " + info.skills.length + " skills" : "")
-    : "";
+  $("#chat-agent-meta").textContent = formatAgentMeta(info);
   $("#refresh-history").hidden = false;
   $("#toggle-scratchpad").hidden = false;
   $("#empty-state").hidden = true;
@@ -597,10 +620,14 @@ async function syncHistory(id, replaceOptimistic, fullReset = false) {
       }
     }
     renderTranscriptItems(loadedTurns, false);
+    updateAgentTurnCount(id, loadedTurns.length);
     scrollTranscriptToBottom();
     return;
   }
-  if (turns.length === 0) return;
+  if (turns.length === 0) {
+    if (cursor === 0) updateAgentTurnCount(id, 0);
+    return;
+  }
 
   const added = appendDurableTurns(turns);
   if (added > 0) {
@@ -623,6 +650,7 @@ function appendDurableTurns(turns) {
   if (fresh.length === 0) return 0;
   const isIncremental = loadedTurns.length > fresh.length;
   renderTranscriptItems(isIncremental ? fresh : loadedTurns, isIncremental);
+  updateAgentTurnCount(currentAgent, loadedTurns.length);
   return fresh.length;
 }
 
@@ -2194,13 +2222,9 @@ $("#media-file").addEventListener("change", async () => {
         text: data.text,
         parts: [{ type: "attachment", mimeType: data.mimeType }],
       };
-      if (typeof data.seq === "number" && data.seq > 0) {
-        seenSeqs.add(data.seq);
-        if (data.seq > lastSeq) lastSeq = data.seq;
+      if (appendDurableTurns([attTurn]) > 0) {
+        scrollTranscriptToBottom();
       }
-      loadedTurns.push(attTurn);
-      renderTranscriptItems([attTurn], true);
-      scrollTranscriptToBottom();
     }
   } catch (err) {
     $("#send-error").textContent = "Upload failed: " + err.message;
