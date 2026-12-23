@@ -35,7 +35,30 @@
 
   <aside id="sidebar" class="sidebar" aria-label="Agents">
     <div class="sidebar-header">
-      <span class="wordmark">wacky-web</span>
+      <div class="sidebar-header-left">
+        <button id="menu-toggle" class="icon-btn" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="settings-menu" title="Menu">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="3.5" y1="5.5" x2="16.5" y2="5.5"/>
+            <line x1="3.5" y1="10" x2="16.5" y2="10"/>
+            <line x1="3.5" y1="14.5" x2="16.5" y2="14.5"/>
+          </svg>
+        </button>
+        <span class="wordmark">wacky-web</span>
+      </div>
+      <div id="settings-menu" class="settings-menu" role="region" aria-label="Settings" hidden>
+        <div id="notify-box" class="menu-notify">
+          <div class="notify-row">
+            <span class="notify-label">Notifications</span>
+            <button id="notify-toggle" class="notify-toggle" type="button" aria-pressed="false">Off</button>
+          </div>
+          <div id="notify-actions" class="notify-actions" hidden>
+            <button id="notify-test" class="btn-subtle notify-test-btn" type="button">Send test</button>
+          </div>
+          <p id="notify-hint" class="notify-hint" hidden></p>
+        </div>
+        <div class="menu-divider" role="separator"></div>
+        <button id="logout" class="btn-ghost menu-logout" type="button">Log out</button>
+      </div>
       <button id="close-sidebar" class="icon-btn" type="button" aria-label="Collapse sidebar" title="Collapse sidebar">
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="3" y="3.5" width="14" height="13" rx="2"/>
@@ -57,20 +80,6 @@
         <div class="sidebar-label">Links</div>
         <ul id="external-links-list" class="nav-list"></ul>
       </nav>
-    </div>
-
-    <div class="sidebar-footer">
-      <div id="notify-box" class="notify-box">
-        <div class="notify-row">
-          <span class="notify-label">Notifications</span>
-          <button id="notify-toggle" class="notify-toggle" type="button" aria-pressed="false">Off</button>
-        </div>
-        <div id="notify-actions" class="notify-actions" hidden>
-          <button id="notify-test" class="btn-subtle notify-test-btn" type="button">Send test</button>
-        </div>
-        <p id="notify-hint" class="notify-hint" hidden></p>
-      </div>
-      <button id="logout" class="btn-ghost" type="button">Log out</button>
     </div>
   </aside>
 
