@@ -100,8 +100,25 @@ function updateScrim() {
   $("#scrim").hidden = !show;
 }
 
+function setSettingsMenu(open, restoreFocus = false) {
+  const menu = $("#settings-menu");
+  const btn = $("#menu-toggle");
+  if (!menu || !btn) return;
+  const wasOpen = !menu.hidden;
+  menu.hidden = !open;
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+  btn.setAttribute("aria-label", open ? "Close menu" : "Open menu");
+  if (open && !wasOpen) {
+    const first = [...menu.querySelectorAll("button:not(:disabled)")].find((b) => !b.closest("[hidden]"));
+    if (first) first.focus();
+  } else if (!open && wasOpen && restoreFocus) {
+    btn.focus();
+  }
+}
+
 function setMobileSidebar(open) {
   $("#app").classList.toggle("mobile-sidebar-open", open);
+  if (!open) setSettingsMenu(false);
   if (open && isMobile()) setScratchpadPanel(false);
   updateScrim();
 }
@@ -127,6 +144,7 @@ function showLogin() {
   if (streamAbort) streamAbort.abort();
   stopSessionWatch();
   clearLiveWatchTurn();
+  setSettingsMenu(false);
   isLoggedIn = false;
   stopBusyPolling();
   busyAgents = {};
@@ -2492,15 +2510,39 @@ function formatBytes(n) {
 }
 
 // Chrome / panel toggles
+$("#menu-toggle").addEventListener("click", () => {
+  setSettingsMenu($("#settings-menu").hidden);
+});
+
+document.addEventListener("click", (e) => {
+  const menu = $("#settings-menu");
+  const btn = $("#menu-toggle");
+  if (!menu || menu.hidden) return;
+  if (menu.contains(e.target) || (btn && btn.contains(e.target))) return;
+  setSettingsMenu(false);
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    const menu = $("#settings-menu");
+    if (menu && !menu.hidden) {
+      e.preventDefault();
+      setSettingsMenu(false, true);
+    }
+  }
+});
+
 $("#toggle-sidebar").addEventListener("click", () => {
   if (isMobile()) {
     setMobileSidebar(!$("#app").classList.contains("mobile-sidebar-open"));
   } else {
-    $("#app").classList.toggle("sidebar-collapsed");
+    const collapsed = $("#app").classList.toggle("sidebar-collapsed");
+    if (collapsed) setSettingsMenu(false);
   }
 });
 
 $("#close-sidebar").addEventListener("click", () => {
+  setSettingsMenu(false);
   if (isMobile()) {
     setMobileSidebar(false);
   } else {
