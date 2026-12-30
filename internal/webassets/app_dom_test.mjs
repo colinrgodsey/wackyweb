@@ -881,3 +881,84 @@ test("a page-sent turn with two tool rounds keeps live text, running tools, and 
   assert.equal(reloadCount(res1), 1, "round 1 tool result once after reload");
   assert.equal(reloadCount(res2), 1, "round 2 tool result once after reload");
 });
+
+test("watch tool_update after a flushed stored tool_call before text updates in place without duplicating", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, turns, record } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+
+  const afterCallText = "Queued the file check.";
+  const finalText = "Check complete.";
+  const args1 = '{"path":"notes.md"}';
+  const res1 = '{"text":"notes ok"}';
+
+  doc.querySelector("#message").value = "run flushed tool order";
+  const sendPromise = doc.querySelector("#send-form").fire("submit", { preventDefault() {} });
+  await settle();
+
+  const userTurn = turn(12, "user", [textPart("run flushed tool order")]);
+  record(userTurn);
+  watch.pushEvent({ type: "turn", seq: 12, turn: userTurn });
+  await settle();
+
+  // Stored model turn has tool_call BEFORE text, so renderTranscriptItems flushes
+  // the tool row before rendering the trailing prose.
+  const flushedModel = turn(13, "model", [callPart("call_1", args1), textPart(afterCallText)]);
+  record(flushedModel);
+  watch.pushEvent({ type: "turn", seq: 13, turn: flushedModel });
+  await settle();
+
+  assert.equal(doc.querySelectorAll(".disclosure-tool").length, 1, "one durable tool row before watch update");
+  assert.equal(doc.querySelectorAll('[data-live-watch="1"]').length, 0, "no live-watch bubble after stored model turn");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 1, "typing dots show while flushed tool call runs");
+
+  // Watch tool_call and tool_update for the flushed durable call must update in place.
+  watch.pushEvent({ type: "tool_call", seq: 14, callId: "call_1", tool: "read_file", summary: args1 });
+  await settle();
+  assert.equal(doc.querySelectorAll(".disclosure-tool").length, 1, "watch tool_call for flushed call does not duplicate row");
+  assert.equal(doc.querySelectorAll('[data-live-watch="1"]').length, 0, "no live-watch bubble created for flushed tool_call");
+  assert.equal(doc.querySelector("#transcript").textContent.includes("running"), true, "flushed durable row reflects running status");
+
+  watch.pushEvent({ type: "tool_update", seq: 14, callId: "call_1", tool: "read_file", status: "completed", summary: "notes ok" });
+  await settle();
+  assert.equal(doc.querySelectorAll(".disclosure-tool").length, 1, "watch tool_update for flushed call updates in place without duplicating");
+  assert.equal(doc.querySelectorAll('[data-live-watch="1"]').length, 0, "no live-watch bubble created for flushed tool_update");
+  assert.equal(doc.querySelector("#transcript").textContent.includes("completed"), true, "flushed durable row reflects completed status");
+
+  // Stored tool_result pairs in place with the flushed durable call.
+  const resultTurn = turn(14, "user", [resultPart("call_1", res1)]);
+  record(resultTurn);
+  watch.pushEvent({ type: "turn", seq: 14, turn: resultTurn });
+  await settle();
+  assert.equal(doc.querySelectorAll(".disclosure-tool").length, 1, "stored tool_result pairs with flushed tool row");
+  assert.equal(doc.querySelector("#transcript").textContent.split("Arguments").length - 1, 1, "arguments appear once");
+  assert.equal(doc.querySelector("#transcript").textContent.split("Result").length - 1, 1, "result appears once");
+  assert.equal(doc.querySelector("#transcript").textContent.split(res1).length - 1, 1, "full stored result paired in place");
+
+  // Final reply finishes the turn cleanly.
+  const finalModel = turn(15, "model", [textPart(finalText)]);
+  record(finalModel);
+  watch.pushEvent({ type: "turn", seq: 15, turn: finalModel });
+  await settle();
+  turns.pushEvent({ type: "done" });
+  turns.close();
+  await sendPromise;
+  await settle();
+
+  assert.equal(doc.querySelectorAll(".disclosure-tool").length, 1, "one tool row at end of turn");
+  assert.equal(doc.querySelectorAll('[data-live-watch="1"]').length, 0, "no live-watch bubble left behind");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "no typing indicator left behind");
+
+  // Reload keeps the flushed tool call and result paired once.
+  await ctx.openAgent("demo");
+  await settle();
+  const reloaded = doc.querySelector("#transcript").textContent;
+  assert.equal(doc.querySelectorAll(".disclosure-tool").length, 1, "one tool row after reload");
+  assert.equal(reloaded.split("Arguments").length - 1, 1, "arguments once after reload");
+  assert.equal(reloaded.split("Result").length - 1, 1, "result once after reload");
+  assert.equal(reloaded.split(res1).length - 1, 1, "result payload once after reload");
+  assert.equal(reloaded.split(afterCallText).length - 1, 1, "trailing text once after reload");
+  assert.equal(reloaded.split(finalText).length - 1, 1, "final reply once after reload");
+});

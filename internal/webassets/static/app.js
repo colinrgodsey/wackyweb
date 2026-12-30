@@ -764,21 +764,42 @@ function findDurableTailTool(callId, toolName) {
   if (!tailModelState || !tailModelState.blockEl || !tailModelState.blockEl.isConnected) {
     return null;
   }
-  const list = tailModelState.pendingTools;
-  if (!Array.isArray(list) || list.length === 0) return null;
+  const pending = Array.isArray(tailModelState.pendingTools) ? tailModelState.pendingTools : [];
+  const flushed = Array.isArray(tailModelState.flushedRuns) ? tailModelState.flushedRuns : [];
   if (callId) {
-    const byId = list.find((t) => t.id === callId);
-    if (byId) return byId;
+    const byId = pending.find((t) => t.id === callId);
+    if (byId) return { tool: byId, run: null };
+    for (let i = flushed.length - 1; i >= 0; i--) {
+      const run = flushed[i];
+      const match = run.tools.find((t) => t.id === callId);
+      if (match) return { tool: match, run };
+    }
   }
   if (toolName) {
-    const byName = list.find((t) => t.name === toolName && !t.hasResult);
-    if (byName) return byName;
+    const byName = pending.find((t) => t.name === toolName && !t.hasResult);
+    if (byName) return { tool: byName, run: null };
+    for (let i = flushed.length - 1; i >= 0; i--) {
+      const run = flushed[i];
+      const match = run.tools.find((t) => t.name === toolName && !t.hasResult);
+      if (match) return { tool: match, run };
+    }
   }
   return null;
 }
 
-function rerenderDurableTailTools() {
+function rerenderDurableTailTools(run = null) {
   if (!tailModelState || !tailModelState.blockEl || !tailModelState.blockEl.isConnected) return;
+  if (run) {
+    if (!run.tools || run.tools.length === 0) return;
+    const nextEl = makeToolRunElement(run.tools);
+    if (run.el && run.el.parentNode === tailModelState.blockEl) {
+      run.el.replaceWith(nextEl);
+    } else {
+      tailModelState.blockEl.appendChild(nextEl);
+    }
+    run.el = nextEl;
+    return;
+  }
   if (!tailModelState.pendingTools || tailModelState.pendingTools.length === 0) return;
   const nextEl = makeToolRunElement(tailModelState.pendingTools);
   if (tailModelState.toolRunEl && tailModelState.toolRunEl.parentNode === tailModelState.blockEl) {
@@ -922,10 +943,10 @@ function handleWatchEvent(agentId, gen, ev) {
       {
         const durable = findDurableTailTool(ev.callId, "");
         if (durable) {
-          if (!durable.hasResult) {
-            durable.status = "running";
-            if (!durable.args && ev.summary) durable.args = ev.summary;
-            rerenderDurableTailTools();
+          if (!durable.tool.hasResult) {
+            durable.tool.status = "running";
+            if (!durable.tool.args && ev.summary) durable.tool.args = ev.summary;
+            rerenderDurableTailTools(durable.run);
           }
         } else {
           const lt = ensureLiveWatchTurn();
@@ -960,11 +981,11 @@ function handleWatchEvent(agentId, gen, ev) {
         } else {
           const durable = findDurableTailTool(ev.callId, ev.tool || "tool");
           if (durable) {
-            durable.status = ev.status || "completed";
-            if (!durable.hasResult && ev.summary) {
-              durable.result = ev.summary;
+            durable.tool.status = ev.status || "completed";
+            if (!durable.tool.hasResult && ev.summary) {
+              durable.tool.result = ev.summary;
             }
-            rerenderDurableTailTools();
+            rerenderDurableTailTools(durable.run);
           } else {
             const nextLt = ensureLiveWatchTurn();
             nextLt.tools.push({
@@ -1156,6 +1177,7 @@ function renderTranscriptItems(turns, appendOnly) {
   let modelBlock = appendOnly && tailModelState && tailModelState.blockEl.isConnected ? tailModelState.blockEl : null;
   let pendingTools = appendOnly && tailModelState && modelBlock ? tailModelState.pendingTools : [];
   let toolRunEl = appendOnly && tailModelState && modelBlock && tailModelState.toolRunEl && tailModelState.toolRunEl.isConnected ? tailModelState.toolRunEl : null;
+  let flushedRuns = appendOnly && tailModelState && modelBlock && Array.isArray(tailModelState.flushedRuns) ? tailModelState.flushedRuns : [];
 
   const ensureModelBlock = () => {
     if (!modelBlock) {
@@ -1180,6 +1202,7 @@ function renderTranscriptItems(turns, appendOnly) {
   const flushTools = () => {
     if (pendingTools.length === 0) return;
     renderPendingTools();
+    flushedRuns.push({ tools: pendingTools, el: toolRunEl });
     pendingTools = [];
     toolRunEl = null;
   };
@@ -1191,22 +1214,60 @@ function renderTranscriptItems(turns, appendOnly) {
     }
     modelBlock = null;
     toolRunEl = null;
+    flushedRuns = [];
     tailModelState = null;
   };
 
+  const rerenderFlushedRun = (run) => {
+    if (!run || !run.tools || run.tools.length === 0) return;
+    ensureModelBlock();
+    const nextEl = makeToolRunElement(run.tools);
+    if (run.el && run.el.parentNode === modelBlock) {
+      run.el.replaceWith(nextEl);
+    } else {
+      modelBlock.appendChild(nextEl);
+    }
+    run.el = nextEl;
+  };
+
   const attachToolResult = (part) => {
-    // Pair with an unmatched tool call in the active run (prefer exact ID match, else name).
-    let match = null;
+    // Pair with an unmatched tool call in the active model block (prefer exact ID match across
+    // pending and flushed runs, then fall back to unmatched tool name).
     if (part.id) {
-      match = pendingTools.find((t) => t.id === part.id && !t.hasResult);
+      const match = pendingTools.find((t) => t.id === part.id && !t.hasResult);
+      if (match) {
+        match.result = part.detail || "";
+        match.hasResult = true;
+        return;
+      }
+      for (let i = flushedRuns.length - 1; i >= 0; i--) {
+        const run = flushedRuns[i];
+        const flushedMatch = run.tools.find((t) => t.id === part.id && !t.hasResult);
+        if (flushedMatch) {
+          flushedMatch.result = part.detail || "";
+          flushedMatch.hasResult = true;
+          rerenderFlushedRun(run);
+          return;
+        }
+      }
     }
-    if (!match && part.name) {
-      match = pendingTools.find((t) => t.name === part.name && !t.hasResult);
-    }
-    if (match) {
-      match.result = part.detail || "";
-      match.hasResult = true;
-      return;
+    if (part.name) {
+      const match = pendingTools.find((t) => t.name === part.name && !t.hasResult);
+      if (match) {
+        match.result = part.detail || "";
+        match.hasResult = true;
+        return;
+      }
+      for (let i = flushedRuns.length - 1; i >= 0; i--) {
+        const run = flushedRuns[i];
+        const flushedMatch = run.tools.find((t) => t.name === part.name && !t.hasResult);
+        if (flushedMatch) {
+          flushedMatch.result = part.detail || "";
+          flushedMatch.hasResult = true;
+          rerenderFlushedRun(run);
+          return;
+        }
+      }
     }
     // Orphan result with no preceding call in this run.
     pendingTools.push({
@@ -1307,7 +1368,7 @@ function renderTranscriptItems(turns, appendOnly) {
     modelBlock.remove();
     modelBlock = null;
   }
-  tailModelState = modelBlock ? { blockEl: modelBlock, pendingTools, toolRunEl } : null;
+  tailModelState = modelBlock ? { blockEl: modelBlock, pendingTools, toolRunEl, flushedRuns } : null;
   updateTypingIndicator();
 }
 
