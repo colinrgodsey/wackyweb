@@ -322,13 +322,18 @@ function isNearTranscriptBottom() {
 
 function shouldShowTypingIndicator() {
   if (!currentAgent) return false;
-  if (localStreamAgent === currentAgent) {
+  // While the page-sent local bubble is still active, hide dots once live text
+  // arrives. After the first stored model turn retires the local bubble, watch
+  // state drives live rendering and dots until the turn finishes (without
+  // treating localStreamAgent itself as busy once watchTurnActive is false).
+  const localLive = localStreamAgent === currentAgent && !(activeLocalTurn && activeLocalTurn.superseded);
+  if (localLive) {
     return !localStreamHasText;
   }
   if (watchStreamHasText) {
     return false;
   }
-  return watchTurnActive || isAgentBusy(currentAgent);
+  return watchTurnActive || Object.prototype.hasOwnProperty.call(busyAgents, currentAgent);
 }
 
 function updateTypingIndicator() {
@@ -707,6 +712,23 @@ function clearLiveWatchTurn() {
   watchStreamHasText = false;
 }
 
+// Once the stored turn for a page-sent message is on screen the live bubble has
+// nothing left to show: the stored turns carry the same text and tool rows, and
+// anything the local stream sends from here on is stored again as a turn. Taking
+// the bubble out of the transcript here keeps a turn that stops for compaction
+// from being drawn twice while it is still running.
+function retireLocalTurnBubble(state) {
+  state.superseded = true;
+  if (state.li) {
+    state.li.remove();
+  }
+  state.liveTools.length = 0;
+  state.activity.replaceChildren();
+  state.prose.replaceChildren();
+  state.streamText = "";
+  localStreamHasText = false;
+}
+
 function ensureLiveWatchTurn() {
   if (liveWatchTurn && liveWatchTurn.li && liveWatchTurn.li.isConnected) {
     return liveWatchTurn;
@@ -736,6 +758,57 @@ function rerenderLiveWatchTools(lt) {
   if (lt.tools.length > 0) {
     lt.activity.appendChild(makeToolRunElement(lt.tools));
   }
+}
+
+function findDurableTailTool(callId, toolName) {
+  if (!tailModelState || !tailModelState.blockEl || !tailModelState.blockEl.isConnected) {
+    return null;
+  }
+  const pending = Array.isArray(tailModelState.pendingTools) ? tailModelState.pendingTools : [];
+  const flushed = Array.isArray(tailModelState.flushedRuns) ? tailModelState.flushedRuns : [];
+  if (callId) {
+    const byId = pending.find((t) => t.id === callId);
+    if (byId) return { tool: byId, run: null };
+    for (let i = flushed.length - 1; i >= 0; i--) {
+      const run = flushed[i];
+      const match = run.tools.find((t) => t.id === callId);
+      if (match) return { tool: match, run };
+    }
+    return null;
+  }
+  if (toolName) {
+    const byName = pending.find((t) => t.name === toolName && !t.hasResult);
+    if (byName) return { tool: byName, run: null };
+    for (let i = flushed.length - 1; i >= 0; i--) {
+      const run = flushed[i];
+      const match = run.tools.find((t) => t.name === toolName && !t.hasResult);
+      if (match) return { tool: match, run };
+    }
+  }
+  return null;
+}
+
+function rerenderDurableTailTools(run = null) {
+  if (!tailModelState || !tailModelState.blockEl || !tailModelState.blockEl.isConnected) return;
+  if (run) {
+    if (!run.tools || run.tools.length === 0) return;
+    const nextEl = makeToolRunElement(run.tools);
+    if (run.el && run.el.parentNode === tailModelState.blockEl) {
+      run.el.replaceWith(nextEl);
+    } else {
+      tailModelState.blockEl.appendChild(nextEl);
+    }
+    run.el = nextEl;
+    return;
+  }
+  if (!tailModelState.pendingTools || tailModelState.pendingTools.length === 0) return;
+  const nextEl = makeToolRunElement(tailModelState.pendingTools);
+  if (tailModelState.toolRunEl && tailModelState.toolRunEl.parentNode === tailModelState.blockEl) {
+    tailModelState.toolRunEl.replaceWith(nextEl);
+  } else {
+    tailModelState.blockEl.appendChild(nextEl);
+  }
+  tailModelState.toolRunEl = nextEl;
 }
 
 function scheduleWatchReconnect(agentId, gen) {
@@ -811,6 +884,10 @@ function handleWatchEvent(agentId, gen, ev) {
   if (!ev || currentAgent !== agentId || historyGen !== gen) return;
   const nearBottom = isNearTranscriptBottom();
   const isLocal = localStreamAgent === agentId;
+  // Skip live watch events only while the local bubble is still active; once
+  // the first stored model turn retires it, the watch stream draws later rounds
+  // in order with stored turns.
+  const skipWatchLive = isLocal && !(activeLocalTurn && activeLocalTurn.superseded);
 
   switch (ev.type) {
     case "resync":
@@ -832,11 +909,7 @@ function handleWatchEvent(agentId, gen, ev) {
       } else if (turn.role === "model") {
         clearLiveWatchTurn();
         if (isLocal && activeLocalTurn) {
-          activeLocalTurn.liveTools.length = 0;
-          activeLocalTurn.activity.replaceChildren();
-          activeLocalTurn.streamText = "";
-          activeLocalTurn.prose.replaceChildren();
-          localStreamHasText = false;
+          retireLocalTurnBubble(activeLocalTurn);
         }
         watchTurnActive = hasToolCall;
         if (!hasToolCall) {
@@ -852,7 +925,7 @@ function handleWatchEvent(agentId, gen, ev) {
       break;
     }
     case "token_delta":
-      if (isLocal || !ev.text) return;
+      if (skipWatchLive || !ev.text) return;
       watchTurnActive = true;
       {
         const lt = ensureLiveWatchTurn();
@@ -866,47 +939,68 @@ function handleWatchEvent(agentId, gen, ev) {
       if (nearBottom) scrollTranscriptToBottom();
       break;
     case "tool_call":
-      if (isLocal) return;
+      if (skipWatchLive) return;
       watchTurnActive = true;
       {
-        const lt = ensureLiveWatchTurn();
-        lt.tools.push({
-          id: ev.callId || "",
-          name: ev.tool || "tool",
-          args: ev.summary || "",
-          result: "",
-          status: "running",
-          hasResult: false,
-        });
-        rerenderLiveWatchTools(lt);
+        const durable = findDurableTailTool(ev.callId, "");
+        if (durable) {
+          if (!durable.tool.hasResult) {
+            durable.tool.status = "running";
+            if (!durable.tool.args && ev.summary) durable.tool.args = ev.summary;
+            rerenderDurableTailTools(durable.run);
+          }
+        } else {
+          const lt = ensureLiveWatchTurn();
+          lt.tools.push({
+            id: ev.callId || "",
+            name: ev.tool || "tool",
+            args: ev.summary || "",
+            result: "",
+            status: "running",
+            hasResult: false,
+          });
+          rerenderLiveWatchTools(lt);
+        }
       }
       updateTypingIndicator();
       if (nearBottom) scrollTranscriptToBottom();
       break;
     case "tool_update":
-      if (isLocal) return;
+      if (skipWatchLive) return;
       watchTurnActive = true;
       {
-        const lt = ensureLiveWatchTurn();
-        let target = ev.callId ? lt.tools.find((t) => t.id === ev.callId) : null;
-        if (!target) {
-          target = lt.tools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
-        }
+        const lt = liveWatchTurn && liveWatchTurn.li && liveWatchTurn.li.isConnected ? liveWatchTurn : null;
+        const target = lt
+          ? ev.callId
+            ? lt.tools.find((t) => t.id === ev.callId)
+            : lt.tools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult)
+          : null;
         if (target) {
           target.status = ev.status || "completed";
           target.result = ev.summary || "";
           target.hasResult = true;
+          rerenderLiveWatchTools(lt);
         } else {
-          lt.tools.push({
-            id: ev.callId || "",
-            name: ev.tool || "tool",
-            args: "",
-            result: ev.summary || "",
-            status: ev.status || "completed",
-            hasResult: true,
-          });
+          const durable = findDurableTailTool(ev.callId, ev.callId ? "" : ev.tool || "tool");
+          if (durable) {
+            durable.tool.status = ev.status || "completed";
+            if (!durable.tool.hasResult && ev.summary) {
+              durable.tool.result = ev.summary;
+            }
+            rerenderDurableTailTools(durable.run);
+          } else {
+            const nextLt = ensureLiveWatchTurn();
+            nextLt.tools.push({
+              id: ev.callId || "",
+              name: ev.tool || "tool",
+              args: "",
+              result: ev.summary || "",
+              status: ev.status || "completed",
+              hasResult: true,
+            });
+            rerenderLiveWatchTools(nextLt);
+          }
         }
-        rerenderLiveWatchTools(lt);
       }
       updateTypingIndicator();
       if (nearBottom) scrollTranscriptToBottom();
@@ -1085,6 +1179,7 @@ function renderTranscriptItems(turns, appendOnly) {
   let modelBlock = appendOnly && tailModelState && tailModelState.blockEl.isConnected ? tailModelState.blockEl : null;
   let pendingTools = appendOnly && tailModelState && modelBlock ? tailModelState.pendingTools : [];
   let toolRunEl = appendOnly && tailModelState && modelBlock && tailModelState.toolRunEl && tailModelState.toolRunEl.isConnected ? tailModelState.toolRunEl : null;
+  let flushedRuns = appendOnly && tailModelState && modelBlock && Array.isArray(tailModelState.flushedRuns) ? tailModelState.flushedRuns : [];
 
   const ensureModelBlock = () => {
     if (!modelBlock) {
@@ -1109,6 +1204,7 @@ function renderTranscriptItems(turns, appendOnly) {
   const flushTools = () => {
     if (pendingTools.length === 0) return;
     renderPendingTools();
+    flushedRuns.push({ tools: pendingTools, el: toolRunEl });
     pendingTools = [];
     toolRunEl = null;
   };
@@ -1120,22 +1216,60 @@ function renderTranscriptItems(turns, appendOnly) {
     }
     modelBlock = null;
     toolRunEl = null;
+    flushedRuns = [];
     tailModelState = null;
   };
 
+  const rerenderFlushedRun = (run) => {
+    if (!run || !run.tools || run.tools.length === 0) return;
+    ensureModelBlock();
+    const nextEl = makeToolRunElement(run.tools);
+    if (run.el && run.el.parentNode === modelBlock) {
+      run.el.replaceWith(nextEl);
+    } else {
+      modelBlock.appendChild(nextEl);
+    }
+    run.el = nextEl;
+  };
+
   const attachToolResult = (part) => {
-    // Pair with an unmatched tool call in the active run (prefer exact ID match, else name).
-    let match = null;
+    // Pair with an unmatched tool call in the active model block: match exact ID
+    // across pending and flushed runs when part.id is present; only fall back to
+    // unmatched tool name when part.id is absent.
     if (part.id) {
-      match = pendingTools.find((t) => t.id === part.id && !t.hasResult);
-    }
-    if (!match && part.name) {
-      match = pendingTools.find((t) => t.name === part.name && !t.hasResult);
-    }
-    if (match) {
-      match.result = part.detail || "";
-      match.hasResult = true;
-      return;
+      const match = pendingTools.find((t) => t.id === part.id && !t.hasResult);
+      if (match) {
+        match.result = part.detail || "";
+        match.hasResult = true;
+        return;
+      }
+      for (let i = flushedRuns.length - 1; i >= 0; i--) {
+        const run = flushedRuns[i];
+        const flushedMatch = run.tools.find((t) => t.id === part.id && !t.hasResult);
+        if (flushedMatch) {
+          flushedMatch.result = part.detail || "";
+          flushedMatch.hasResult = true;
+          rerenderFlushedRun(run);
+          return;
+        }
+      }
+    } else if (part.name) {
+      const match = pendingTools.find((t) => t.name === part.name && !t.hasResult);
+      if (match) {
+        match.result = part.detail || "";
+        match.hasResult = true;
+        return;
+      }
+      for (let i = flushedRuns.length - 1; i >= 0; i--) {
+        const run = flushedRuns[i];
+        const flushedMatch = run.tools.find((t) => t.name === part.name && !t.hasResult);
+        if (flushedMatch) {
+          flushedMatch.result = part.detail || "";
+          flushedMatch.hasResult = true;
+          rerenderFlushedRun(run);
+          return;
+        }
+      }
     }
     // Orphan result with no preceding call in this run.
     pendingTools.push({
@@ -1236,7 +1370,7 @@ function renderTranscriptItems(turns, appendOnly) {
     modelBlock.remove();
     modelBlock = null;
   }
-  tailModelState = modelBlock ? { blockEl: modelBlock, pendingTools, toolRunEl } : null;
+  tailModelState = modelBlock ? { blockEl: modelBlock, pendingTools, toolRunEl, flushedRuns } : null;
   updateTypingIndicator();
 }
 
@@ -2032,6 +2166,7 @@ $("#send-form").addEventListener("submit", async (e) => {
     prose: modelTurn.prose,
     liveTools,
     streamText: "",
+    superseded: false,
   };
   activeLocalTurn = localState;
   localStreamAgent = agentId;
@@ -2076,11 +2211,13 @@ $("#send-form").addEventListener("submit", async (e) => {
       switch (ev.type) {
         case "text":
           localState.streamText += ev.text;
-          if (ev.text && !localStreamHasText) {
-            localStreamHasText = true;
-            updateTypingIndicator();
+          if (!localState.superseded) {
+            if (ev.text && !localStreamHasText) {
+              localStreamHasText = true;
+              updateTypingIndicator();
+            }
+            renderProse(modelTurn.prose, localState.streamText);
           }
-          renderProse(modelTurn.prose, localState.streamText);
           break;
         case "tool_call":
           liveTools.push({
@@ -2091,13 +2228,14 @@ $("#send-form").addEventListener("submit", async (e) => {
             status: "running",
             hasResult: false,
           });
-          rerenderLiveTools();
+          if (!localState.superseded) {
+            rerenderLiveTools();
+          }
           break;
         case "tool_update": {
-          let target = ev.callId ? liveTools.find((t) => t.id === ev.callId) : null;
-          if (!target) {
-            target = liveTools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
-          }
+          const target = ev.callId
+            ? liveTools.find((t) => t.id === ev.callId)
+            : liveTools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
           if (target) {
             target.status = ev.status || "completed";
             target.result = ev.summary || "";
@@ -2112,7 +2250,9 @@ $("#send-form").addEventListener("submit", async (e) => {
               hasResult: true,
             });
           }
-          rerenderLiveTools();
+          if (!localState.superseded) {
+            rerenderLiveTools();
+          }
           break;
         }
         case "warning":
@@ -2154,6 +2294,10 @@ $("#send-form").addEventListener("submit", async (e) => {
       localStreamHasText = false;
       localStreamSince = "";
       activeLocalTurn = null;
+      if (currentAgent === agentId) {
+        watchTurnActive = false;
+        clearLiveWatchTurn();
+      }
       setSending(false);
       updateBusyUI();
     }
