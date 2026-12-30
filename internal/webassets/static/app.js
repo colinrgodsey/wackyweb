@@ -323,6 +323,11 @@ function isNearTranscriptBottom() {
 function shouldShowTypingIndicator() {
   if (!currentAgent) return false;
   if (localStreamAgent === currentAgent) {
+    // Once the stored turn for a page-sent message supersedes the live bubble,
+    // keep the typing indicator hidden while the local stream finishes.
+    if (activeLocalTurn && activeLocalTurn.superseded) {
+      return false;
+    }
     return !localStreamHasText;
   }
   if (watchStreamHasText) {

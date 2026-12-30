@@ -1,14 +1,14 @@
-// Regression test for internal/webassets/static/app.js: replays a recorded
-// event sequence for one page-sent turn that stopped for compaction and checks
-// the transcript shows every stored turn once, live and after a reload.
+// Regression test for internal/webassets/static/app.js: replays a synthetic
+// event sequence for one page-sent turn that stops for compaction and checks
+// the transcript shows every stored turn once, live and after a reload,
+// without recreating the typing indicator after the live bubble is retired.
 //
-// The recorded turn (stored turns seq 55666..55676) is one message sent from the
-// page: a model turn with thinking, text and two run_command calls, the two tool
+// The synthetic turn (stored turns seq 12..18) is one message sent from the
+// page: a model turn with thinking, text and two read_file calls, the two tool
 // results, the early-stop text, the compaction notice, the continuation user
-// turn, and the reply after the compaction. The long thinking text is shortened
-// here. The turn is what the page got wrong: the stored turns were drawn, and
-// the live bubble under them filled again with the tool results and the
-// early-stop text while the turn kept running.
+// turn, and the reply after the compaction. Before the fix, the stored turns
+// were drawn and the live bubble under them filled again with the tool results
+// and the early-stop text while the turn kept running.
 //
 // app.js runs in a vm context against the small DOM shim below; the watch SSE,
 // the local /turns stream and /history are driven event by event.
@@ -365,6 +365,10 @@ function makeDocument() {
     const idOnly = sel.match(/^#([A-Za-z0-9_-]+)$/);
     if (idOnly) {
       const id = idOnly[1];
+      const found = queryAll(doc.documentElement, sel)[0];
+      if (found) return found;
+      // app.js adds and removes the typing row itself; a missing one is null.
+      if (id === "typing-indicator") return null;
       if (!doc._byId.has(id)) {
         const el = new El(doc, id.endsWith("-tpl") ? "template" : "div");
         el.attrs.id = id;
@@ -438,31 +442,25 @@ const jsonResponse = (obj) => ({
   text: async () => JSON.stringify(obj),
 });
 
-// --------------------------------------------------------- recorded session
+// ---------------------------------------------------------- synthetic events
 
-const FIRST_TEXT = "I’ll add a concise backgrounding discipline to `BRAIN.md`, leaving `AGENTS.md` untouched.";
-const STOP_TEXT =
-  "[Accumulated tool context reached ~395965 tokens (measured by provider; exceeding 385952 budget threshold for 400000 contextWindow) - stopping turn early to allow session compaction.]";
-const NOTICE_TEXT =
-  "<COMPACTION_NOTICE>\nSome turns from earlier in this session were just archived. PERSISTENT_MEMORY above was just rewritten or appended to reflect everything known up to the start of the session - if what follows references something not covered there, it's no longer directly visible.\nThe full session from before this compaction can be loaded with load_old_session.\n</COMPACTION_NOTICE>";
-const CONTINUATION_TEXT =
-  '<CONTINUATION reason="post-compaction">Session context was compacted. Resume and complete your task from where you left off, referencing any updated persistent memory.</CONTINUATION>';
-const REPLY_TEXT = "I’m resuming the `BRAIN.md` edit and checking the current memory notes after compaction.";
+// Neutral synthetic events with generic tool and file names.
+const FIRST_TEXT = "I'll add a short note about long-running work to the project notes.";
+const STOP_TEXT = "[Turn stopped early to allow session compaction.]";
+const NOTICE_TEXT = "Session compacted.";
+const CONTINUATION_TEXT = "Session context was compacted. Resume where you left off.";
+const REPLY_TEXT = "Resuming the notes edit after compaction.";
 const THINK_TEXT = "I need to respond to the latest user message first.";
-
-// Substrings that survive the prose renderer (inline code spans drop their backticks).
-const FIRST_MARK = "concise backgrounding discipline";
-const REPLY_MARK = "edit and checking the current memory notes after compaction.";
 
 const textPart = (text) => ({ type: "text", text });
 const thinkingPart = (text) => ({ type: "thinking", text });
-const callPart = (id, args) => ({ type: "tool_call", id, name: "run_command", detail: args });
-const resultPart = (id, detail) => ({ type: "tool_result", id, name: "run_command", detail });
+const callPart = (id, args) => ({ type: "tool_call", id, name: "read_file", detail: args });
+const resultPart = (id, detail) => ({ type: "tool_result", id, name: "read_file", detail });
 
-const ARGS1 = '{"command":"files-rw","args":["access"]}';
-const ARGS2 = '{"command":"files-rw","args":["read","BRAIN.md"]}';
-const RESULT1 = '{"output":"writable BRAIN.md"}';
-const RESULT2 = '{"output":"# Brain"}';
+const ARGS1 = '{"path":"notes.md"}';
+const ARGS2 = '{"path":"plan.md"}';
+const RESULT1 = '{"text":"project notes"}';
+const RESULT2 = '{"text":"next steps"}';
 
 const turn = (seq, role, parts) => ({
   seq,
@@ -472,18 +470,18 @@ const turn = (seq, role, parts) => ({
 });
 
 const PRIOR_TURNS = [
-  turn(55664, "user", [textPart("morning check")]),
-  turn(55665, "model", [textPart("All quiet.")]),
+  turn(10, "user", [textPart("morning check")]),
+  turn(11, "model", [textPart("All quiet.")]),
 ];
 
 const NEW_TURNS = [
-  turn(55666, "user", [textPart("please add a backgrounding rule to BRAIN.md")]),
-  turn(55667, "model", [thinkingPart(THINK_TEXT), textPart(FIRST_TEXT), callPart("call_1", ARGS1), callPart("call_2", ARGS2)]),
-  turn(55672, "user", [resultPart("call_1", RESULT1), resultPart("call_2", RESULT2)]),
-  turn(55673, "model", [textPart(STOP_TEXT)]),
-  turn(55674, "user", [textPart(NOTICE_TEXT)]),
-  turn(55675, "user", [textPart(CONTINUATION_TEXT)]),
-  turn(55676, "model", [thinkingPart(THINK_TEXT), textPart(REPLY_TEXT)]),
+  turn(12, "user", [textPart("please add a note about long-running work")]),
+  turn(13, "model", [thinkingPart(THINK_TEXT), textPart(FIRST_TEXT), callPart("call_1", ARGS1), callPart("call_2", ARGS2)]),
+  turn(14, "user", [resultPart("call_1", RESULT1), resultPart("call_2", RESULT2)]),
+  turn(15, "model", [textPart(STOP_TEXT)]),
+  turn(16, "user", [textPart(NOTICE_TEXT)]),
+  turn(17, "user", [textPart(CONTINUATION_TEXT)]),
+  turn(18, "model", [thinkingPart(THINK_TEXT), textPart(REPLY_TEXT)]),
 ];
 
 // ------------------------------------------------------------------- harness
@@ -578,43 +576,55 @@ test("a page-sent turn that stops for compaction is drawn once", async () => {
   await settle();
   assert.equal(doc.querySelector("#transcript").textContent.includes(STOP_TEXT), false);
 
-  doc.querySelector("#message").value = "please add a backgrounding rule to BRAIN.md";
+  doc.querySelector("#message").value = "please add a note about long-running work";
   const sendPromise = doc.querySelector("#send-form").fire("submit", { preventDefault() {} });
   await settle();
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 1, "typing indicator shows before live text arrives");
 
   // watch: the user's own message is stored
   record(NEW_TURNS[0]);
-  watch.pushEvent({ type: "turn", seq: 55666, turn: NEW_TURNS[0] });
+  watch.pushEvent({ type: "turn", seq: 12, turn: NEW_TURNS[0] });
   await settle();
 
   // local stream: first model text and the two tool calls
   turns.pushEvent({ type: "text", text: FIRST_TEXT });
-  turns.pushEvent({ type: "tool_call", callId: "call_1", tool: "run_command", summary: ARGS1 });
-  turns.pushEvent({ type: "tool_call", callId: "call_2", tool: "run_command", summary: ARGS2 });
+  turns.pushEvent({ type: "tool_call", callId: "call_1", tool: "read_file", summary: ARGS1 });
+  turns.pushEvent({ type: "tool_call", callId: "call_2", tool: "read_file", summary: ARGS2 });
   await settle();
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing indicator hides once live text streams");
 
   // watch: the stored model turn (text + 2 calls) arrives and is drawn
   record(NEW_TURNS[1]);
-  watch.pushEvent({ type: "turn", seq: 55667, turn: NEW_TURNS[1] });
+  watch.pushEvent({ type: "turn", seq: 13, turn: NEW_TURNS[1] });
   await settle();
+  assert.equal(
+    doc.querySelectorAll("#typing-indicator").length,
+    0,
+    "typing indicator stays hidden once the stored model turn supersedes the live bubble"
+  );
 
   // watch: the stored results turn pairs in place with the stored tool group
   record(NEW_TURNS[2]);
-  watch.pushEvent({ type: "turn", seq: 55672, turn: NEW_TURNS[2] });
+  watch.pushEvent({ type: "turn", seq: 14, turn: NEW_TURNS[2] });
   await settle();
 
   // watch: the stored early-stop turn is drawn
   record(NEW_TURNS[3]);
-  watch.pushEvent({ type: "turn", seq: 55673, turn: NEW_TURNS[3] });
+  watch.pushEvent({ type: "turn", seq: 15, turn: NEW_TURNS[3] });
   await settle();
+  assert.equal(
+    doc.querySelectorAll("#typing-indicator").length,
+    0,
+    "typing indicator stays hidden after the stored early-stop turn"
+  );
 
   // local stream: the tool results and the early-stop text still arrive on the live stream
-  turns.pushEvent({ type: "tool_update", callId: "call_1", tool: "run_command", status: "completed", summary: "found 1 match" });
-  turns.pushEvent({ type: "tool_update", callId: "call_2", tool: "run_command", status: "completed", summary: "1 file" });
+  turns.pushEvent({ type: "tool_update", callId: "call_1", tool: "read_file", status: "completed", summary: "project notes" });
+  turns.pushEvent({ type: "tool_update", callId: "call_2", tool: "read_file", status: "completed", summary: "next steps" });
   turns.pushEvent({ type: "text", text: STOP_TEXT });
   await settle();
 
-  // Screenshot moment: the turn is still running (the early stop just happened;
+  // Mid-turn check: the turn is still running (the early stop just happened;
   // no done yet), so anything the live bubble still holds is on screen beside
   // the stored turns.
   const mid = doc.querySelector("#transcript").textContent;
@@ -623,22 +633,24 @@ test("a page-sent turn that stops for compaction is drawn once", async () => {
   assert.equal(midCount("Used 2 tools"), 1, "the tool group is drawn once while the turn is still running");
   assert.equal(midCount("Arguments"), 2, "both tool rows keep their arguments once");
   assert.equal(midCount("Result"), 2, "both tool rows pair with their results once");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing indicator is not recreated while superseded");
 
   // watch: compaction notice, continuation, and the continuation reply
   record(NEW_TURNS[4]);
   watch.pushEvent({
     type: "compaction",
-    seq: 55674,
+    seq: 16,
     compaction: { summary: NOTICE_TEXT, turn: NEW_TURNS[4] },
   });
   record(NEW_TURNS[5]);
-  watch.pushEvent({ type: "turn", seq: 55675, turn: NEW_TURNS[5] });
+  watch.pushEvent({ type: "turn", seq: 17, turn: NEW_TURNS[5] });
   await settle();
 
   turns.pushEvent({ type: "text", text: REPLY_TEXT });
   record(NEW_TURNS[6]);
-  watch.pushEvent({ type: "turn", seq: 55676, turn: NEW_TURNS[6] });
+  watch.pushEvent({ type: "turn", seq: 18, turn: NEW_TURNS[6] });
   await settle();
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing indicator stays hidden after continuation reply");
 
   turns.pushEvent({ type: "done" });
   turns.close();
@@ -648,11 +660,12 @@ test("a page-sent turn that stops for compaction is drawn once", async () => {
   const text = doc.querySelector("#transcript").textContent;
   const countOf = (s) => text.split(s).length - 1;
   assert.equal(countOf(STOP_TEXT), 1, "the early-stop text must be drawn once");
-  assert.equal(countOf(FIRST_MARK), 1, "the model text must be drawn once");
-  assert.equal(countOf(REPLY_MARK), 1, "the continuation reply must be drawn once");
+  assert.equal(countOf(FIRST_TEXT), 1, "the model text must be drawn once");
+  assert.equal(countOf(REPLY_TEXT), 1, "the continuation reply must be drawn once");
   assert.equal(countOf("Used 2 tools"), 1, "the tool group must be drawn once");
   assert.equal(countOf(NOTICE_TEXT), 1, "the compaction notice must be drawn once");
   assert.equal(doc.querySelectorAll('[data-optimistic="1"]').length, 0, "the live bubble is gone when the turn ends");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "no typing indicator left behind when the turn ends");
 
   // ...and the same after a reload: every stored turn shows once.
   await ctx.openAgent("demo");
@@ -660,8 +673,8 @@ test("a page-sent turn that stops for compaction is drawn once", async () => {
   const reloaded = doc.querySelector("#transcript").textContent;
   const reloadCount = (s) => reloaded.split(s).length - 1;
   assert.equal(reloadCount(STOP_TEXT), 1, "early-stop text once after a reload");
-  assert.equal(reloadCount(FIRST_MARK), 1, "model text once after a reload");
-  assert.equal(reloadCount(REPLY_MARK), 1, "continuation reply once after a reload");
+  assert.equal(reloadCount(FIRST_TEXT), 1, "model text once after a reload");
+  assert.equal(reloadCount(REPLY_TEXT), 1, "continuation reply once after a reload");
   assert.equal(reloadCount("Used 2 tools"), 1, "tool group once after a reload");
   assert.equal(reloadCount(NOTICE_TEXT), 1, "compaction notice once after a reload");
   assert.equal(reloadCount("Arguments"), 2, "tool arguments stay paired after a reload");
@@ -678,22 +691,25 @@ test("a page-sent turn still streams live before its stored turn arrives", async
   doc.querySelector("#message").value = "quick question";
   const sendPromise = doc.querySelector("#send-form").fire("submit", { preventDefault() {} });
   await settle();
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 1, "typing indicator shows before live text arrives");
 
   const streaming = "streaming answer";
   turns.pushEvent({ type: "text", text: streaming });
   await settle();
   assert.equal(doc.querySelector("#transcript").textContent.includes(streaming), true, "live text shows before the stored turn");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing indicator hides once live text streams");
 
-  const userTurn = turn(55666, "user", [textPart("quick question")]);
-  const modelTurn = turn(55667, "model", [textPart(streaming)]);
+  const userTurn = turn(12, "user", [textPart("quick question")]);
+  const modelTurn = turn(13, "model", [textPart(streaming)]);
   record(userTurn);
-  watch.pushEvent({ type: "turn", seq: 55666, turn: userTurn });
+  watch.pushEvent({ type: "turn", seq: 12, turn: userTurn });
   await settle();
   record(modelTurn);
-  watch.pushEvent({ type: "turn", seq: 55667, turn: modelTurn });
+  watch.pushEvent({ type: "turn", seq: 13, turn: modelTurn });
   await settle();
   const mid = doc.querySelector("#transcript").textContent;
   assert.equal(mid.split(streaming).length - 1, 1, "stored turn replaces the live bubble, not adds to it");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing indicator stays hidden once the stored turn supersedes the live bubble");
 
   turns.pushEvent({ type: "done" });
   turns.close();
@@ -702,4 +718,5 @@ test("a page-sent turn still streams live before its stored turn arrives", async
   const text = doc.querySelector("#transcript").textContent;
   assert.equal(text.split(streaming).length - 1, 1, "one copy after the turn ends");
   assert.equal(doc.querySelectorAll('[data-optimistic="1"]').length, 0, "no live bubble left behind");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "no typing indicator left behind");
 });
