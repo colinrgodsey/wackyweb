@@ -707,6 +707,23 @@ function clearLiveWatchTurn() {
   watchStreamHasText = false;
 }
 
+// Once the stored turn for a page-sent message is on screen the live bubble has
+// nothing left to show: the stored turns carry the same text and tool rows, and
+// anything the local stream sends from here on is stored again as a turn. Taking
+// the bubble out of the transcript here keeps a turn that stops for compaction
+// from being drawn twice while it is still running.
+function retireLocalTurnBubble(state) {
+  state.superseded = true;
+  if (state.li) {
+    state.li.remove();
+  }
+  state.liveTools.length = 0;
+  state.activity.replaceChildren();
+  state.prose.replaceChildren();
+  state.streamText = "";
+  localStreamHasText = false;
+}
+
 function ensureLiveWatchTurn() {
   if (liveWatchTurn && liveWatchTurn.li && liveWatchTurn.li.isConnected) {
     return liveWatchTurn;
@@ -832,11 +849,7 @@ function handleWatchEvent(agentId, gen, ev) {
       } else if (turn.role === "model") {
         clearLiveWatchTurn();
         if (isLocal && activeLocalTurn) {
-          activeLocalTurn.liveTools.length = 0;
-          activeLocalTurn.activity.replaceChildren();
-          activeLocalTurn.streamText = "";
-          activeLocalTurn.prose.replaceChildren();
-          localStreamHasText = false;
+          retireLocalTurnBubble(activeLocalTurn);
         }
         watchTurnActive = hasToolCall;
         if (!hasToolCall) {
@@ -2032,6 +2045,7 @@ $("#send-form").addEventListener("submit", async (e) => {
     prose: modelTurn.prose,
     liveTools,
     streamText: "",
+    superseded: false,
   };
   activeLocalTurn = localState;
   localStreamAgent = agentId;
@@ -2076,11 +2090,13 @@ $("#send-form").addEventListener("submit", async (e) => {
       switch (ev.type) {
         case "text":
           localState.streamText += ev.text;
-          if (ev.text && !localStreamHasText) {
-            localStreamHasText = true;
-            updateTypingIndicator();
+          if (!localState.superseded) {
+            if (ev.text && !localStreamHasText) {
+              localStreamHasText = true;
+              updateTypingIndicator();
+            }
+            renderProse(modelTurn.prose, localState.streamText);
           }
-          renderProse(modelTurn.prose, localState.streamText);
           break;
         case "tool_call":
           liveTools.push({
@@ -2091,7 +2107,9 @@ $("#send-form").addEventListener("submit", async (e) => {
             status: "running",
             hasResult: false,
           });
-          rerenderLiveTools();
+          if (!localState.superseded) {
+            rerenderLiveTools();
+          }
           break;
         case "tool_update": {
           let target = ev.callId ? liveTools.find((t) => t.id === ev.callId) : null;
@@ -2112,7 +2130,9 @@ $("#send-form").addEventListener("submit", async (e) => {
               hasResult: true,
             });
           }
-          rerenderLiveTools();
+          if (!localState.superseded) {
+            rerenderLiveTools();
+          }
           break;
         }
         case "warning":

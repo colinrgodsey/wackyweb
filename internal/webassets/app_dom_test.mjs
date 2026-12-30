@@ -1,0 +1,705 @@
+// Regression test for internal/webassets/static/app.js: replays a recorded
+// event sequence for one page-sent turn that stopped for compaction and checks
+// the transcript shows every stored turn once, live and after a reload.
+//
+// The recorded turn (stored turns seq 55666..55676) is one message sent from the
+// page: a model turn with thinking, text and two run_command calls, the two tool
+// results, the early-stop text, the compaction notice, the continuation user
+// turn, and the reply after the compaction. The long thinking text is shortened
+// here. The turn is what the page got wrong: the stored turns were drawn, and
+// the live bubble under them filled again with the tool results and the
+// early-stop text while the turn kept running.
+//
+// app.js runs in a vm context against the small DOM shim below; the watch SSE,
+// the local /turns stream and /history are driven event by event.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const appSource = fs.readFileSync(path.join(here, "static", "app.js"), "utf8");
+
+// ---------------------------------------------------------------- tiny DOM
+
+const listenersOf = (el) => {
+  if (!el.listeners) el.listeners = new Map();
+  return el.listeners;
+};
+
+class TextNode {
+  constructor(text) {
+    this.nodeType = 3;
+    this.textContent = text;
+    this.parentNode = null;
+  }
+  cloneNode() {
+    return new TextNode(this.textContent);
+  }
+}
+
+class ClassList {
+  constructor(el) {
+    this.el = el;
+  }
+  values() {
+    return (this.el.className || "").split(/\s+/).filter(Boolean);
+  }
+  add(...names) {
+    const set = new Set(this.values());
+    for (const n of names) if (n) set.add(n);
+    this.el.className = [...set].join(" ");
+  }
+  remove(...names) {
+    const set = new Set(this.values());
+    for (const n of names) set.delete(n);
+    this.el.className = [...set].join(" ");
+  }
+  contains(name) {
+    return this.values().includes(name);
+  }
+  toggle(name, force) {
+    const want = force === undefined ? !this.contains(name) : !!force;
+    if (want) this.add(name);
+    else this.remove(name);
+    return want;
+  }
+}
+
+class El {
+  constructor(doc, tag) {
+    this.ownerDocument = doc;
+    this.nodeType = 1;
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {};
+    this.attrs = {};
+    this.className = "";
+    this.classList = new ClassList(this);
+    this.style = { setProperty() {} };
+    this.listeners = new Map();
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.checked = false;
+    this.title = "";
+    this.type = "";
+    this.src = "";
+    this.href = "";
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 0;
+  }
+  cloneNode(deep) {
+    const copy = new El(this.ownerDocument, this.tagName);
+    copy.className = this.className;
+    copy.attrs = { ...this.attrs };
+    copy.dataset = { ...this.dataset };
+    if (deep) for (const c of this.children) copy.appendChild(c.cloneNode(true));
+    return copy;
+  }
+  get id() {
+    return this.attrs.id || "";
+  }
+  set id(v) {
+    this.attrs.id = String(v);
+  }
+  get textContent() {
+    let out = "";
+    for (const c of this.children) out += c.textContent || "";
+    return out;
+  }
+  set textContent(v) {
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    const s = v == null ? "" : String(v);
+    if (s !== "") {
+      const t = new TextNode(s);
+      t.parentNode = this;
+      this.children.push(t);
+    }
+  }
+  get childElementCount() {
+    let n = 0;
+    for (const c of this.children) if (c.nodeType === 1) n++;
+    return n;
+  }
+  get firstChild() {
+    return this.children[0] || null;
+  }
+  get firstElementChild() {
+    return this.children.find((c) => c.nodeType === 1) || null;
+  }
+  get isConnected() {
+    let n = this;
+    while (n) {
+      if (n === this.ownerDocument.documentElement) return true;
+      n = n.parentNode;
+    }
+    return false;
+  }
+  appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  append(...nodes) {
+    for (const n of nodes) this.appendChild(typeof n === "string" ? new TextNode(n) : n);
+  }
+  insertBefore(node, ref) {
+    if (!ref) return this.appendChild(node);
+    const i = this.children.indexOf(ref);
+    if (i === -1) return this.appendChild(node);
+    if (node.parentNode) node.parentNode.removeChild(node);
+    node.parentNode = this;
+    this.children.splice(i, 0, node);
+    return node;
+  }
+  removeChild(child) {
+    const i = this.children.indexOf(child);
+    if (i >= 0) {
+      this.children.splice(i, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    for (const n of nodes) this.appendChild(typeof n === "string" ? new TextNode(n) : n);
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+  replaceWith(node) {
+    const p = this.parentNode;
+    if (!p) return;
+    const i = p.children.indexOf(this);
+    if (i < 0) return;
+    p.children[i] = node;
+    node.parentNode = p;
+    this.parentNode = null;
+  }
+  setAttribute(k, v) {
+    if (k === "class") this.className = String(v);
+    else this.attrs[k] = String(v);
+  }
+  getAttribute(k) {
+    if (k === "class") return this.className;
+    return k in this.attrs ? this.attrs[k] : null;
+  }
+  removeAttribute(k) {
+    delete this.attrs[k];
+  }
+  addEventListener(type, fn) {
+    const m = listenersOf(this);
+    if (!m.has(type)) m.set(type, []);
+    m.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const l = listenersOf(this).get(type);
+    if (l) {
+      const i = l.indexOf(fn);
+      if (i >= 0) l.splice(i, 1);
+    }
+  }
+  fire(type, event) {
+    const out = [];
+    for (const fn of listenersOf(this).get(type) || []) out.push(fn(event));
+    return Promise.all(out);
+  }
+  focus() {}
+  blur() {}
+  scrollIntoView() {}
+  closest(sel) {
+    let n = this;
+    while (n && n.nodeType === 1) {
+      if (matchSelector(n, sel, null)) return n;
+      n = n.parentNode;
+    }
+    return null;
+  }
+  querySelector(sel) {
+    return queryAll(this, sel)[0] || null;
+  }
+  querySelectorAll(sel) {
+    return queryAll(this, sel);
+  }
+}
+
+function splitSelectorList(sel) {
+  const out = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of sel) {
+    if (ch === "[" || ch === "(") depth++;
+    if (ch === "]" || ch === ")") depth--;
+    if (ch === "," && depth === 0) {
+      out.push(cur);
+      cur = "";
+    } else cur += ch;
+  }
+  if (cur.trim()) out.push(cur);
+  return out.map((s) => s.trim()).filter(Boolean);
+}
+
+function tokenizeSelector(sel) {
+  const parts = sel.replace(/\s*>\s*/g, " > ").trim().split(/\s+/);
+  const tokens = [];
+  let comb = null;
+  for (const p of parts) {
+    if (p === ">") {
+      comb = ">";
+      continue;
+    }
+    tokens.push({ comb: tokens.length ? comb || " " : null, simple: p });
+    comb = null;
+  }
+  return tokens;
+}
+
+function matchesSimple(el, simple, scopeEl) {
+  if (el.nodeType !== 1) return false;
+  let s = simple;
+  const notM = s.match(/:not\(([^)]+)\)/);
+  if (notM) {
+    if (matchesSimple(el, notM[1], null)) return false;
+    s = s.replace(notM[0], "");
+  }
+  if (s.includes(":scope")) {
+    if (el !== scopeEl) return false;
+    s = s.replace(":scope", "");
+  }
+  if (s.includes(":disabled")) {
+    if (!el.disabled) return false;
+    s = s.replace(":disabled", "");
+  }
+  const tagM = s.match(/^[a-zA-Z][a-zA-Z0-9-]*/);
+  if (tagM) {
+    if (el.tagName !== tagM[0].toUpperCase()) return false;
+    s = s.slice(tagM[0].length);
+  }
+  for (const m of s.matchAll(/#([A-Za-z0-9_-]+)/g)) {
+    if ((el.attrs.id || "") !== m[1]) return false;
+  }
+  for (const m of s.matchAll(/\.([A-Za-z0-9_-]+)/g)) {
+    if (!el.classList.contains(m[1])) return false;
+  }
+  for (const m of s.matchAll(/\[([A-Za-z0-9_-]+)(?:="([^"]*)")?\]/g)) {
+    const attr = m[1];
+    const want = m[2];
+    let got;
+    if (attr.startsWith("data-")) {
+      const key = attr.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      got = el.dataset[key];
+    } else {
+      got = el.attrs[attr];
+    }
+    if (want === undefined) {
+      if (got === undefined) return false;
+    } else if (String(got) !== want) return false;
+  }
+  return true;
+}
+
+function matchTokens(el, tokens, i, scopeEl) {
+  if (!matchesSimple(el, tokens[i].simple, scopeEl)) return false;
+  if (i === 0) return true;
+  const comb = tokens[i].comb;
+  if (comb === ">") {
+    const p = el.parentNode;
+    return !!(p && p.nodeType === 1 && matchTokens(p, tokens, i - 1, scopeEl));
+  }
+  let p = el.parentNode;
+  while (p && p.nodeType === 1) {
+    if (matchTokens(p, tokens, i - 1, scopeEl)) return true;
+    p = p.parentNode;
+  }
+  return false;
+}
+
+function matchSelector(el, sel, scopeEl) {
+  for (const group of splitSelectorList(sel)) {
+    const tokens = tokenizeSelector(group);
+    if (tokens.length && matchTokens(el, tokens, tokens.length - 1, scopeEl)) return true;
+  }
+  return false;
+}
+
+function queryAll(root, sel) {
+  const out = [];
+  const walk = (node) => {
+    for (const c of node.children) {
+      if (c.nodeType !== 1) continue;
+      if (matchSelector(c, sel, root)) out.push(c);
+      walk(c);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+function makeDocument() {
+  const doc = {
+    hidden: false,
+    visibilityState: "visible",
+    listeners: new Map(),
+    _byId: new Map(),
+    documentElement: null,
+    body: null,
+  };
+  doc.documentElement = new El(doc, "html");
+  doc.body = new El(doc, "body");
+  doc.documentElement.appendChild(doc.body);
+  doc.createElement = (tag) => new El(doc, tag);
+  doc.createTextNode = (t) => new TextNode(t);
+  doc.addEventListener = (type, fn) => {
+    if (!doc.listeners.has(type)) doc.listeners.set(type, []);
+    doc.listeners.get(type).push(fn);
+  };
+  doc.querySelector = (sel) => {
+    const idOnly = sel.match(/^#([A-Za-z0-9_-]+)$/);
+    if (idOnly) {
+      const id = idOnly[1];
+      if (!doc._byId.has(id)) {
+        const el = new El(doc, id.endsWith("-tpl") ? "template" : "div");
+        el.attrs.id = id;
+        if (id.endsWith("-tpl")) {
+          el.content = new El(doc, "fragment");
+          el.content.appendChild(new El(doc, "svg"));
+        }
+        doc._byId.set(id, el);
+        doc.body.appendChild(el);
+      }
+      return doc._byId.get(id);
+    }
+    return queryAll(doc.documentElement, sel)[0] || null;
+  };
+  doc.querySelectorAll = (sel) => queryAll(doc.documentElement, sel);
+  return doc;
+}
+
+// ------------------------------------------------------------- stream model
+
+class Channel {
+  constructor() {
+    this.queue = [];
+    this.waiting = null;
+    this.closed = false;
+    this.enc = new TextEncoder();
+  }
+  pushEvent(obj) {
+    const bytes = this.enc.encode("data: " + JSON.stringify(obj) + "\n\n");
+    if (this.waiting) {
+      const w = this.waiting;
+      this.waiting = null;
+      w({ value: bytes, done: false });
+    } else this.queue.push(bytes);
+  }
+  close() {
+    this.closed = true;
+    if (this.waiting) {
+      const w = this.waiting;
+      this.waiting = null;
+      w({ value: undefined, done: true });
+    } else this.queue.push(null);
+  }
+  body() {
+    return {
+      getReader: () => ({
+        read: () => {
+          if (this.queue.length) {
+            const v = this.queue.shift();
+            if (v === null) return Promise.resolve({ value: undefined, done: true });
+            return Promise.resolve({ value: v, done: false });
+          }
+          if (this.closed) return Promise.resolve({ value: undefined, done: true });
+          return new Promise((res) => {
+            this.waiting = res;
+          });
+        },
+        cancel: () => {
+          this.closed = true;
+          return Promise.resolve();
+        },
+      }),
+    };
+  }
+}
+
+const jsonResponse = (obj) => ({
+  ok: true,
+  status: 200,
+  json: async () => obj,
+  text: async () => JSON.stringify(obj),
+});
+
+// --------------------------------------------------------- recorded session
+
+const FIRST_TEXT = "I’ll add a concise backgrounding discipline to `BRAIN.md`, leaving `AGENTS.md` untouched.";
+const STOP_TEXT =
+  "[Accumulated tool context reached ~395965 tokens (measured by provider; exceeding 385952 budget threshold for 400000 contextWindow) - stopping turn early to allow session compaction.]";
+const NOTICE_TEXT =
+  "<COMPACTION_NOTICE>\nSome turns from earlier in this session were just archived. PERSISTENT_MEMORY above was just rewritten or appended to reflect everything known up to the start of the session - if what follows references something not covered there, it's no longer directly visible.\nThe full session from before this compaction can be loaded with load_old_session.\n</COMPACTION_NOTICE>";
+const CONTINUATION_TEXT =
+  '<CONTINUATION reason="post-compaction">Session context was compacted. Resume and complete your task from where you left off, referencing any updated persistent memory.</CONTINUATION>';
+const REPLY_TEXT = "I’m resuming the `BRAIN.md` edit and checking the current memory notes after compaction.";
+const THINK_TEXT = "I need to respond to the latest user message first.";
+
+// Substrings that survive the prose renderer (inline code spans drop their backticks).
+const FIRST_MARK = "concise backgrounding discipline";
+const REPLY_MARK = "edit and checking the current memory notes after compaction.";
+
+const textPart = (text) => ({ type: "text", text });
+const thinkingPart = (text) => ({ type: "thinking", text });
+const callPart = (id, args) => ({ type: "tool_call", id, name: "run_command", detail: args });
+const resultPart = (id, detail) => ({ type: "tool_result", id, name: "run_command", detail });
+
+const ARGS1 = '{"command":"files-rw","args":["access"]}';
+const ARGS2 = '{"command":"files-rw","args":["read","BRAIN.md"]}';
+const RESULT1 = '{"output":"writable BRAIN.md"}';
+const RESULT2 = '{"output":"# Brain"}';
+
+const turn = (seq, role, parts) => ({
+  seq,
+  role,
+  text: parts.map((p) => p.text || "").join("\n"),
+  parts,
+});
+
+const PRIOR_TURNS = [
+  turn(55664, "user", [textPart("morning check")]),
+  turn(55665, "model", [textPart("All quiet.")]),
+];
+
+const NEW_TURNS = [
+  turn(55666, "user", [textPart("please add a backgrounding rule to BRAIN.md")]),
+  turn(55667, "model", [thinkingPart(THINK_TEXT), textPart(FIRST_TEXT), callPart("call_1", ARGS1), callPart("call_2", ARGS2)]),
+  turn(55672, "user", [resultPart("call_1", RESULT1), resultPart("call_2", RESULT2)]),
+  turn(55673, "model", [textPart(STOP_TEXT)]),
+  turn(55674, "user", [textPart(NOTICE_TEXT)]),
+  turn(55675, "user", [textPart(CONTINUATION_TEXT)]),
+  turn(55676, "model", [thinkingPart(THINK_TEXT), textPart(REPLY_TEXT)]),
+];
+
+// ------------------------------------------------------------------- harness
+
+function createEnv() {
+  const doc = makeDocument();
+  const store = new Map();
+  const localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  const watch = new Channel();
+  const turns = new Channel();
+  const stored = { turns: PRIOR_TURNS.slice() };
+
+  const fetch = async (url, opts = {}) => {
+    const method = (opts.method || "GET").toUpperCase();
+    if (url === "/api/agents") {
+      return jsonResponse([{ id: "demo", sessionTurns: stored.turns.length, runtimeValid: true, skills: [] }]);
+    }
+    if (url === "/api/links") return jsonResponse([]);
+    if (url === "/api/agents/busy") return jsonResponse({ busy: {} });
+    if (url === "/api/push/config") return jsonResponse({ enabled: false, vapidPublicKey: "" });
+    if (url === "/api/agents/demo/history" || url.startsWith("/api/agents/demo/history?")) {
+      const q = url.includes("after_seq=") ? Number(url.split("after_seq=")[1]) : 0;
+      return jsonResponse(stored.turns.filter((t) => t.seq > q));
+    }
+    if (url.startsWith("/api/agents/demo/watch")) return { ok: true, status: 200, body: watch.body() };
+    if (url === "/api/agents/demo/turns" && method === "POST") {
+      return { ok: true, status: 200, body: turns.body() };
+    }
+    return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
+  };
+
+  const win = {
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    visualViewport: null,
+    isSecureContext: false,
+    location: { origin: "http://localhost", href: "http://localhost/", pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    navigator: { userAgent: "node", platform: "linux", maxTouchPoints: 0 },
+  };
+  const timers = [];
+  const ctx = vm.createContext({
+    console,
+    JSON,
+    setTimeout,
+    clearTimeout,
+    setInterval: (fn, ms) => {
+      timers.push({ fn, ms });
+      return timers.length;
+    },
+    clearInterval() {},
+    TextDecoder,
+    TextEncoder,
+    AbortController,
+    URL,
+    URLSearchParams,
+    fetch,
+    document: doc,
+    window: win,
+    navigator: win.navigator,
+    localStorage,
+    location: win.location,
+    history: win.history,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+  });
+  vm.runInContext(appSource, ctx, { filename: "app.js" });
+
+  const record = (t) => {
+    stored.turns.push(t);
+  };
+  return { ctx, doc, watch, turns, stored, record };
+}
+
+const tick = () => new Promise((res) => setTimeout(res, 0));
+const settle = async (n = 8) => {
+  for (let i = 0; i < n; i++) await tick();
+};
+
+// -------------------------------------------------------------------- tests
+
+test("a page-sent turn that stops for compaction is drawn once", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, turns, record } = env;
+
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  assert.equal(doc.querySelector("#transcript").textContent.includes(STOP_TEXT), false);
+
+  doc.querySelector("#message").value = "please add a backgrounding rule to BRAIN.md";
+  const sendPromise = doc.querySelector("#send-form").fire("submit", { preventDefault() {} });
+  await settle();
+
+  // watch: the user's own message is stored
+  record(NEW_TURNS[0]);
+  watch.pushEvent({ type: "turn", seq: 55666, turn: NEW_TURNS[0] });
+  await settle();
+
+  // local stream: first model text and the two tool calls
+  turns.pushEvent({ type: "text", text: FIRST_TEXT });
+  turns.pushEvent({ type: "tool_call", callId: "call_1", tool: "run_command", summary: ARGS1 });
+  turns.pushEvent({ type: "tool_call", callId: "call_2", tool: "run_command", summary: ARGS2 });
+  await settle();
+
+  // watch: the stored model turn (text + 2 calls) arrives and is drawn
+  record(NEW_TURNS[1]);
+  watch.pushEvent({ type: "turn", seq: 55667, turn: NEW_TURNS[1] });
+  await settle();
+
+  // watch: the stored results turn pairs in place with the stored tool group
+  record(NEW_TURNS[2]);
+  watch.pushEvent({ type: "turn", seq: 55672, turn: NEW_TURNS[2] });
+  await settle();
+
+  // watch: the stored early-stop turn is drawn
+  record(NEW_TURNS[3]);
+  watch.pushEvent({ type: "turn", seq: 55673, turn: NEW_TURNS[3] });
+  await settle();
+
+  // local stream: the tool results and the early-stop text still arrive on the live stream
+  turns.pushEvent({ type: "tool_update", callId: "call_1", tool: "run_command", status: "completed", summary: "found 1 match" });
+  turns.pushEvent({ type: "tool_update", callId: "call_2", tool: "run_command", status: "completed", summary: "1 file" });
+  turns.pushEvent({ type: "text", text: STOP_TEXT });
+  await settle();
+
+  // Screenshot moment: the turn is still running (the early stop just happened;
+  // no done yet), so anything the live bubble still holds is on screen beside
+  // the stored turns.
+  const mid = doc.querySelector("#transcript").textContent;
+  const midCount = (s) => mid.split(s).length - 1;
+  assert.equal(midCount(STOP_TEXT), 1, "early-stop text is drawn once while the turn is still running");
+  assert.equal(midCount("Used 2 tools"), 1, "the tool group is drawn once while the turn is still running");
+  assert.equal(midCount("Arguments"), 2, "both tool rows keep their arguments once");
+  assert.equal(midCount("Result"), 2, "both tool rows pair with their results once");
+
+  // watch: compaction notice, continuation, and the continuation reply
+  record(NEW_TURNS[4]);
+  watch.pushEvent({
+    type: "compaction",
+    seq: 55674,
+    compaction: { summary: NOTICE_TEXT, turn: NEW_TURNS[4] },
+  });
+  record(NEW_TURNS[5]);
+  watch.pushEvent({ type: "turn", seq: 55675, turn: NEW_TURNS[5] });
+  await settle();
+
+  turns.pushEvent({ type: "text", text: REPLY_TEXT });
+  record(NEW_TURNS[6]);
+  watch.pushEvent({ type: "turn", seq: 55676, turn: NEW_TURNS[6] });
+  await settle();
+
+  turns.pushEvent({ type: "done" });
+  turns.close();
+  await sendPromise;
+  await settle();
+
+  const text = doc.querySelector("#transcript").textContent;
+  const countOf = (s) => text.split(s).length - 1;
+  assert.equal(countOf(STOP_TEXT), 1, "the early-stop text must be drawn once");
+  assert.equal(countOf(FIRST_MARK), 1, "the model text must be drawn once");
+  assert.equal(countOf(REPLY_MARK), 1, "the continuation reply must be drawn once");
+  assert.equal(countOf("Used 2 tools"), 1, "the tool group must be drawn once");
+  assert.equal(countOf(NOTICE_TEXT), 1, "the compaction notice must be drawn once");
+  assert.equal(doc.querySelectorAll('[data-optimistic="1"]').length, 0, "the live bubble is gone when the turn ends");
+
+  // ...and the same after a reload: every stored turn shows once.
+  await ctx.openAgent("demo");
+  await settle();
+  const reloaded = doc.querySelector("#transcript").textContent;
+  const reloadCount = (s) => reloaded.split(s).length - 1;
+  assert.equal(reloadCount(STOP_TEXT), 1, "early-stop text once after a reload");
+  assert.equal(reloadCount(FIRST_MARK), 1, "model text once after a reload");
+  assert.equal(reloadCount(REPLY_MARK), 1, "continuation reply once after a reload");
+  assert.equal(reloadCount("Used 2 tools"), 1, "tool group once after a reload");
+  assert.equal(reloadCount(NOTICE_TEXT), 1, "compaction notice once after a reload");
+  assert.equal(reloadCount("Arguments"), 2, "tool arguments stay paired after a reload");
+  assert.equal(reloadCount("Result"), 2, "tool results stay paired after a reload");
+});
+
+test("a page-sent turn still streams live before its stored turn arrives", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, turns, record } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+
+  doc.querySelector("#message").value = "quick question";
+  const sendPromise = doc.querySelector("#send-form").fire("submit", { preventDefault() {} });
+  await settle();
+
+  const streaming = "streaming answer";
+  turns.pushEvent({ type: "text", text: streaming });
+  await settle();
+  assert.equal(doc.querySelector("#transcript").textContent.includes(streaming), true, "live text shows before the stored turn");
+
+  const userTurn = turn(55666, "user", [textPart("quick question")]);
+  const modelTurn = turn(55667, "model", [textPart(streaming)]);
+  record(userTurn);
+  watch.pushEvent({ type: "turn", seq: 55666, turn: userTurn });
+  await settle();
+  record(modelTurn);
+  watch.pushEvent({ type: "turn", seq: 55667, turn: modelTurn });
+  await settle();
+  const mid = doc.querySelector("#transcript").textContent;
+  assert.equal(mid.split(streaming).length - 1, 1, "stored turn replaces the live bubble, not adds to it");
+
+  turns.pushEvent({ type: "done" });
+  turns.close();
+  await sendPromise;
+  await settle();
+  const text = doc.querySelector("#transcript").textContent;
+  assert.equal(text.split(streaming).length - 1, 1, "one copy after the turn ends");
+  assert.equal(doc.querySelectorAll('[data-optimistic="1"]').length, 0, "no live bubble left behind");
+});
