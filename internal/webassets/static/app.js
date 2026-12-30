@@ -322,18 +322,18 @@ function isNearTranscriptBottom() {
 
 function shouldShowTypingIndicator() {
   if (!currentAgent) return false;
-  if (localStreamAgent === currentAgent) {
-    // Once the stored turn for a page-sent message supersedes the live bubble,
-    // keep the typing indicator hidden while the local stream finishes.
-    if (activeLocalTurn && activeLocalTurn.superseded) {
-      return false;
-    }
+  // While the page-sent local bubble is still active, hide dots once live text
+  // arrives. After the first stored model turn retires the local bubble, watch
+  // state drives live rendering and dots until the turn finishes (without
+  // treating localStreamAgent itself as busy once watchTurnActive is false).
+  const localLive = localStreamAgent === currentAgent && !(activeLocalTurn && activeLocalTurn.superseded);
+  if (localLive) {
     return !localStreamHasText;
   }
   if (watchStreamHasText) {
     return false;
   }
-  return watchTurnActive || isAgentBusy(currentAgent);
+  return watchTurnActive || Object.prototype.hasOwnProperty.call(busyAgents, currentAgent);
 }
 
 function updateTypingIndicator() {
@@ -760,6 +760,35 @@ function rerenderLiveWatchTools(lt) {
   }
 }
 
+function findDurableTailTool(callId, toolName) {
+  if (!tailModelState || !tailModelState.blockEl || !tailModelState.blockEl.isConnected) {
+    return null;
+  }
+  const list = tailModelState.pendingTools;
+  if (!Array.isArray(list) || list.length === 0) return null;
+  if (callId) {
+    const byId = list.find((t) => t.id === callId);
+    if (byId) return byId;
+  }
+  if (toolName) {
+    const byName = list.find((t) => t.name === toolName && !t.hasResult);
+    if (byName) return byName;
+  }
+  return null;
+}
+
+function rerenderDurableTailTools() {
+  if (!tailModelState || !tailModelState.blockEl || !tailModelState.blockEl.isConnected) return;
+  if (!tailModelState.pendingTools || tailModelState.pendingTools.length === 0) return;
+  const nextEl = makeToolRunElement(tailModelState.pendingTools);
+  if (tailModelState.toolRunEl && tailModelState.toolRunEl.parentNode === tailModelState.blockEl) {
+    tailModelState.toolRunEl.replaceWith(nextEl);
+  } else {
+    tailModelState.blockEl.appendChild(nextEl);
+  }
+  tailModelState.toolRunEl = nextEl;
+}
+
 function scheduleWatchReconnect(agentId, gen) {
   if (watchReconnectTimer !== null) {
     clearTimeout(watchReconnectTimer);
@@ -833,6 +862,10 @@ function handleWatchEvent(agentId, gen, ev) {
   if (!ev || currentAgent !== agentId || historyGen !== gen) return;
   const nearBottom = isNearTranscriptBottom();
   const isLocal = localStreamAgent === agentId;
+  // Skip live watch events only while the local bubble is still active; once
+  // the first stored model turn retires it, the watch stream draws later rounds
+  // in order with stored turns.
+  const skipWatchLive = isLocal && !(activeLocalTurn && activeLocalTurn.superseded);
 
   switch (ev.type) {
     case "resync":
@@ -870,7 +903,7 @@ function handleWatchEvent(agentId, gen, ev) {
       break;
     }
     case "token_delta":
-      if (isLocal || !ev.text) return;
+      if (skipWatchLive || !ev.text) return;
       watchTurnActive = true;
       {
         const lt = ensureLiveWatchTurn();
@@ -884,47 +917,67 @@ function handleWatchEvent(agentId, gen, ev) {
       if (nearBottom) scrollTranscriptToBottom();
       break;
     case "tool_call":
-      if (isLocal) return;
+      if (skipWatchLive) return;
       watchTurnActive = true;
       {
-        const lt = ensureLiveWatchTurn();
-        lt.tools.push({
-          id: ev.callId || "",
-          name: ev.tool || "tool",
-          args: ev.summary || "",
-          result: "",
-          status: "running",
-          hasResult: false,
-        });
-        rerenderLiveWatchTools(lt);
+        const durable = findDurableTailTool(ev.callId, "");
+        if (durable) {
+          if (!durable.hasResult) {
+            durable.status = "running";
+            if (!durable.args && ev.summary) durable.args = ev.summary;
+            rerenderDurableTailTools();
+          }
+        } else {
+          const lt = ensureLiveWatchTurn();
+          lt.tools.push({
+            id: ev.callId || "",
+            name: ev.tool || "tool",
+            args: ev.summary || "",
+            result: "",
+            status: "running",
+            hasResult: false,
+          });
+          rerenderLiveWatchTools(lt);
+        }
       }
       updateTypingIndicator();
       if (nearBottom) scrollTranscriptToBottom();
       break;
     case "tool_update":
-      if (isLocal) return;
+      if (skipWatchLive) return;
       watchTurnActive = true;
       {
-        const lt = ensureLiveWatchTurn();
-        let target = ev.callId ? lt.tools.find((t) => t.id === ev.callId) : null;
-        if (!target) {
+        const lt = liveWatchTurn && liveWatchTurn.li && liveWatchTurn.li.isConnected ? liveWatchTurn : null;
+        let target = lt && ev.callId ? lt.tools.find((t) => t.id === ev.callId) : null;
+        if (!target && lt) {
           target = lt.tools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
         }
         if (target) {
           target.status = ev.status || "completed";
           target.result = ev.summary || "";
           target.hasResult = true;
+          rerenderLiveWatchTools(lt);
         } else {
-          lt.tools.push({
-            id: ev.callId || "",
-            name: ev.tool || "tool",
-            args: "",
-            result: ev.summary || "",
-            status: ev.status || "completed",
-            hasResult: true,
-          });
+          const durable = findDurableTailTool(ev.callId, ev.tool || "tool");
+          if (durable) {
+            durable.status = ev.status || "completed";
+            if (!durable.hasResult && ev.summary) {
+              durable.result = ev.summary;
+            }
+            rerenderDurableTailTools();
+          } else {
+            const nextLt = ensureLiveWatchTurn();
+            nextLt.tools.push({
+              id: ev.callId || "",
+              name: ev.tool || "tool",
+              args: "",
+              result: ev.summary || "",
+              status: ev.status || "completed",
+              hasResult: true,
+            });
+            rerenderLiveWatchTools(nextLt);
+          }
         }
-        rerenderLiveWatchTools(lt);
       }
       updateTypingIndicator();
       if (nearBottom) scrollTranscriptToBottom();
@@ -2179,6 +2232,10 @@ $("#send-form").addEventListener("submit", async (e) => {
       localStreamHasText = false;
       localStreamSince = "";
       activeLocalTurn = null;
+      if (currentAgent === agentId) {
+        watchTurnActive = false;
+        clearLiveWatchTurn();
+      }
       setSending(false);
       updateBusyUI();
     }

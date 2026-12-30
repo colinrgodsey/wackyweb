@@ -1,7 +1,8 @@
-// Regression test for internal/webassets/static/app.js: replays a synthetic
-// event sequence for one page-sent turn that stops for compaction and checks
-// the transcript shows every stored turn once, live and after a reload,
-// without recreating the typing indicator after the live bubble is retired.
+// Regression test for internal/webassets/static/app.js: replays synthetic
+// event sequences for page-sent turns (early-stop compaction, single-reply
+// streaming, and multi-round tool execution) and checks that every stored turn
+// appears once live and after reload while live text, running tools, and
+// typing dots stay visible between stored turns until the turn finishes.
 //
 // The synthetic turn (stored turns seq 12..18) is one message sent from the
 // page: a model turn with thinking, text and two read_file calls, the two tool
@@ -599,14 +600,19 @@ test("a page-sent turn that stops for compaction is drawn once", async () => {
   await settle();
   assert.equal(
     doc.querySelectorAll("#typing-indicator").length,
-    0,
-    "typing indicator stays hidden once the stored model turn supersedes the live bubble"
+    1,
+    "typing indicator stays visible while the stored turn's tool calls are still running"
   );
 
   // watch: the stored results turn pairs in place with the stored tool group
   record(NEW_TURNS[2]);
   watch.pushEvent({ type: "turn", seq: 14, turn: NEW_TURNS[2] });
   await settle();
+  assert.equal(
+    doc.querySelectorAll("#typing-indicator").length,
+    1,
+    "typing indicator stays visible while waiting for the next model turn"
+  );
 
   // watch: the stored early-stop turn is drawn
   record(NEW_TURNS[3]);
@@ -615,7 +621,7 @@ test("a page-sent turn that stops for compaction is drawn once", async () => {
   assert.equal(
     doc.querySelectorAll("#typing-indicator").length,
     0,
-    "typing indicator stays hidden after the stored early-stop turn"
+    "typing indicator hides once a stored model turn without tool calls is drawn"
   );
 
   // local stream: the tool results and the early-stop text still arrive on the live stream
@@ -633,7 +639,7 @@ test("a page-sent turn that stops for compaction is drawn once", async () => {
   assert.equal(midCount("Used 2 tools"), 1, "the tool group is drawn once while the turn is still running");
   assert.equal(midCount("Arguments"), 2, "both tool rows keep their arguments once");
   assert.equal(midCount("Result"), 2, "both tool rows pair with their results once");
-  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing indicator is not recreated while superseded");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing indicator stays hidden on superseded local stream events");
 
   // watch: compaction notice, continuation, and the continuation reply
   record(NEW_TURNS[4]);
@@ -645,8 +651,22 @@ test("a page-sent turn that stops for compaction is drawn once", async () => {
   record(NEW_TURNS[5]);
   watch.pushEvent({ type: "turn", seq: 17, turn: NEW_TURNS[5] });
   await settle();
+  assert.equal(
+    doc.querySelectorAll("#typing-indicator").length,
+    1,
+    "typing indicator returns after the continuation user turn while waiting for the reply"
+  );
 
   turns.pushEvent({ type: "text", text: REPLY_TEXT });
+  watch.pushEvent({ type: "token_delta", seq: 18, text: REPLY_TEXT });
+  await settle();
+  assert.equal(
+    doc.querySelector("#transcript").textContent.split(REPLY_TEXT).length - 1,
+    1,
+    "continuation reply streams live once via watch before its stored turn arrives"
+  );
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing indicator hides while continuation reply streams live");
+
   record(NEW_TURNS[6]);
   watch.pushEvent({ type: "turn", seq: 18, turn: NEW_TURNS[6] });
   await settle();
@@ -719,4 +739,145 @@ test("a page-sent turn still streams live before its stored turn arrives", async
   assert.equal(text.split(streaming).length - 1, 1, "one copy after the turn ends");
   assert.equal(doc.querySelectorAll('[data-optimistic="1"]').length, 0, "no live bubble left behind");
   assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "no typing indicator left behind");
+});
+
+test("a page-sent turn with two tool rounds keeps live text, running tools, and typing dots between stored turns", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, turns, record } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+
+  const round1Text = "Checking the project notes first.";
+  const round2Chunk1 = "Now checking ";
+  const round2Chunk2 = "the follow-up plan.";
+  const round2Text = round2Chunk1 + round2Chunk2;
+  const finalText = "Both files look consistent.";
+  const args1 = '{"path":"notes.md"}';
+  const args2 = '{"path":"plan.md"}';
+  const res1 = '{"text":"notes ok"}';
+  const res2 = '{"text":"plan ok"}';
+
+  doc.querySelector("#message").value = "check both files";
+  const sendPromise = doc.querySelector("#send-form").fire("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 1, "typing dots show before first-round text");
+
+  const userTurn = turn(12, "user", [textPart("check both files")]);
+  record(userTurn);
+  watch.pushEvent({ type: "turn", seq: 12, turn: userTurn });
+  await settle();
+
+  // Round 1 streams live on the local bubble; watch deltas are skipped while local bubble is active.
+  turns.pushEvent({ type: "text", text: round1Text });
+  watch.pushEvent({ type: "token_delta", seq: 13, text: round1Text });
+  turns.pushEvent({ type: "tool_call", callId: "call_1", tool: "read_file", summary: args1 });
+  await settle();
+  assert.equal(doc.querySelector("#transcript").textContent.split(round1Text).length - 1, 1, "round 1 text shown once while local bubble is active");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing dots hide while round 1 text is live");
+
+  // Stored round 1 model turn retires the local bubble; tool call is pending so dots appear.
+  const round1Model = turn(13, "model", [textPart(round1Text), callPart("call_1", args1)]);
+  record(round1Model);
+  watch.pushEvent({ type: "turn", seq: 13, turn: round1Model });
+  await settle();
+  assert.equal(doc.querySelector("#transcript").textContent.split(round1Text).length - 1, 1, "round 1 text drawn once after stored turn");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 1, "typing dots show after round 1 stored turn while tool runs");
+
+  // Late watch tool_update for already-stored call_1 updates in place without duplicating the tool row.
+  watch.pushEvent({ type: "tool_update", seq: 14, callId: "call_1", tool: "read_file", status: "completed", summary: "notes ok" });
+  await settle();
+  assert.equal(doc.querySelector("#transcript").textContent.split("Used read_file").length - 1, 1, "watch tool_update for stored call_1 does not duplicate tool row");
+
+  // Stored round 1 tool result arrives; waiting for round 2 so dots remain visible.
+  const round1Result = turn(14, "user", [resultPart("call_1", res1)]);
+  record(round1Result);
+  watch.pushEvent({ type: "turn", seq: 14, turn: round1Result });
+  await settle();
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 1, "typing dots stay visible between stored turns when nothing live is shown yet");
+
+  // Round 2: watch takes over live rendering after supersession.
+  // First, live text streams chunk by chunk.
+  watch.pushEvent({ type: "token_delta", seq: 15, text: round2Chunk1 });
+  await settle();
+  assert.equal(doc.querySelector("#transcript").textContent.includes(round2Chunk1), true, "round 2 first chunk streams live");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing dots hide once round 2 live text arrives");
+
+  watch.pushEvent({ type: "token_delta", seq: 15, text: round2Chunk2 });
+  watch.pushEvent({ type: "tool_call", callId: "call_2", tool: "read_file", summary: args2 });
+  await settle();
+  const round2Live = doc.querySelector("#transcript").textContent;
+  assert.equal(round2Live.split(round2Text).length - 1, 1, "round 2 live text shown once before stored turn");
+  assert.equal(round2Live.includes("running"), true, "round 2 running tool status is visible live");
+  assert.equal(round2Live.includes(args2), true, "round 2 running tool arguments are visible live");
+  assert.equal(doc.querySelectorAll(".disclosure-tool").length, 2, "one stored tool row plus one live running tool row");
+
+  // Round 2 stored model turn replaces the live watch bubble without duplicating text or tool row.
+  const round2Model = turn(15, "model", [textPart(round2Text), callPart("call_2", args2)]);
+  record(round2Model);
+  watch.pushEvent({ type: "turn", seq: 15, turn: round2Model });
+  await settle();
+  const afterRound2Model = doc.querySelector("#transcript").textContent;
+  assert.equal(afterRound2Model.split(round2Text).length - 1, 1, "round 2 text drawn once after stored turn");
+  assert.equal(doc.querySelectorAll(".disclosure-tool").length, 2, "round 2 tool row drawn once after stored turn");
+  assert.equal(afterRound2Model.split("Arguments").length - 1, 2, "both tool rows keep their arguments once after stored turn");
+  assert.equal(doc.querySelectorAll('[data-live-watch="1"]').length, 0, "live watch bubble cleared when round 2 stored turn arrives");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 1, "typing dots return while round 2 tool runs");
+
+  // Round 2 stored tool result arrives; waiting for final reply so dots stay visible.
+  const round2Result = turn(16, "user", [resultPart("call_2", res2)]);
+  record(round2Result);
+  watch.pushEvent({ type: "turn", seq: 16, turn: round2Result });
+  await settle();
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 1, "typing dots stay visible while waiting for final answer");
+
+  // Final reply streams live via watch, then lands as the final stored model turn.
+  watch.pushEvent({ type: "token_delta", seq: 17, text: finalText });
+  await settle();
+  assert.equal(doc.querySelector("#transcript").textContent.split(finalText).length - 1, 1, "final reply streams live before stored turn");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing dots hide while final reply streams");
+
+  const finalModel = turn(17, "model", [textPart(finalText)]);
+  record(finalModel);
+  watch.pushEvent({ type: "turn", seq: 17, turn: finalModel });
+  await settle();
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "typing dots hide once final stored model turn lands");
+
+  // Late local stream events after supersession are ignored, then done ends the turn cleanly.
+  turns.pushEvent({ type: "text", text: round2Text });
+  turns.pushEvent({ type: "tool_call", callId: "call_2", tool: "read_file", summary: args2 });
+  turns.pushEvent({ type: "tool_update", callId: "call_2", tool: "read_file", status: "completed", summary: "plan ok" });
+  turns.pushEvent({ type: "text", text: finalText });
+  turns.pushEvent({ type: "done" });
+  turns.close();
+  await sendPromise;
+  await settle();
+
+  const text = doc.querySelector("#transcript").textContent;
+  const countOf = (s) => text.split(s).length - 1;
+  assert.equal(countOf(round1Text), 1, "round 1 text drawn once at end of turn");
+  assert.equal(countOf(round2Text), 1, "round 2 text drawn once at end of turn");
+  assert.equal(countOf(finalText), 1, "final text drawn once at end of turn");
+  assert.equal(doc.querySelectorAll(".disclosure-tool").length, 2, "both tool rows drawn once at end of turn");
+  assert.equal(countOf("Arguments"), 2, "both tool rows keep their arguments once at end of turn");
+  assert.equal(countOf("Result"), 2, "both tool rows pair with their results once at end of turn");
+  assert.equal(countOf(res1), 1, "round 1 tool result drawn once at end of turn");
+  assert.equal(countOf(res2), 1, "round 2 tool result drawn once at end of turn");
+  assert.equal(doc.querySelectorAll('[data-optimistic="1"]').length, 0, "no optimistic bubble left behind");
+  assert.equal(doc.querySelectorAll('[data-live-watch="1"]').length, 0, "no live watch bubble left behind");
+  assert.equal(doc.querySelectorAll("#typing-indicator").length, 0, "no typing indicator left behind");
+
+  // Reload produces the exact same drawn-once transcript.
+  await ctx.openAgent("demo");
+  await settle();
+  const reloaded = doc.querySelector("#transcript").textContent;
+  const reloadCount = (s) => reloaded.split(s).length - 1;
+  assert.equal(reloadCount(round1Text), 1, "round 1 text once after reload");
+  assert.equal(reloadCount(round2Text), 1, "round 2 text once after reload");
+  assert.equal(reloadCount(finalText), 1, "final text once after reload");
+  assert.equal(doc.querySelectorAll(".disclosure-tool").length, 2, "both tool rows once after reload");
+  assert.equal(reloadCount("Arguments"), 2, "tool arguments stay paired after reload");
+  assert.equal(reloadCount("Result"), 2, "tool results stay paired after reload");
+  assert.equal(reloadCount(res1), 1, "round 1 tool result once after reload");
+  assert.equal(reloadCount(res2), 1, "round 2 tool result once after reload");
 });
