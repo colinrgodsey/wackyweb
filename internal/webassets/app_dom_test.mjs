@@ -962,3 +962,104 @@ test("watch tool_update after a flushed stored tool_call before text updates in 
   assert.equal(reloaded.split(afterCallText).length - 1, 1, "trailing text once after reload");
   assert.equal(reloaded.split(finalText).length - 1, 1, "final reply once after reload");
 });
+
+test("same-name concurrent tool updates match by exact callId across durable, live-watch, and local streams", async () => {
+  // Part A: watch path — durable call_1 and live-watch call_2 are both named read_file.
+  // A late update for call_1 must update durable call_1, not hijack live call_2.
+  {
+    const env = createEnv();
+    const { ctx, doc, watch, turns, record } = env;
+    await ctx.loadAgents();
+    await ctx.openAgent("demo");
+    await settle();
+
+    const args1 = '{"path":"notes.md"}';
+    const args2 = '{"path":"plan.md"}';
+
+    doc.querySelector("#message").value = "run concurrent reads";
+    const sendPromise = doc.querySelector("#send-form").fire("submit", { preventDefault() {} });
+    await settle();
+
+    const userTurn = turn(12, "user", [textPart("run concurrent reads")]);
+    record(userTurn);
+    watch.pushEvent({ type: "turn", seq: 12, turn: userTurn });
+    await settle();
+
+    const modelTurn = turn(13, "model", [callPart("call_1", args1)]);
+    record(modelTurn);
+    watch.pushEvent({ type: "turn", seq: 13, turn: modelTurn });
+    await settle();
+
+    // Live-watch announces a second same-name tool call (call_2).
+    watch.pushEvent({ type: "tool_call", seq: 14, callId: "call_2", tool: "read_file", summary: args2 });
+    await settle();
+    assert.equal(doc.querySelectorAll(".disclosure-tool").length, 2, "one durable call_1 and one live call_2");
+
+    // Late update for call_1 arrives while call_2 is still running in liveWatchTurn.
+    watch.pushEvent({ type: "tool_update", seq: 14, callId: "call_1", tool: "read_file", status: "completed", summary: "old-result" });
+    await settle();
+
+    const liveBubble = doc.querySelector('[data-live-watch="1"]');
+    assert.ok(liveBubble, "live-watch bubble for call_2 remains mounted");
+    assert.equal(liveBubble.textContent.includes("running"), true, "live call_2 stays running when call_1 updates");
+    assert.equal(liveBubble.textContent.includes("old-result"), false, "live call_2 must not receive call_1's result");
+    assert.equal(liveBubble.textContent.includes("completed"), false, "live call_2 must not be marked completed by call_1's update");
+
+    const allTools = doc.querySelectorAll(".disclosure-tool");
+    assert.equal(allTools.length, 2, "no duplicate tool row created");
+    const durableRow = allTools.find((el) => el.textContent.includes(args1));
+    assert.ok(durableRow, "durable call_1 row exists");
+    assert.equal(durableRow.textContent.includes("completed"), true, "durable call_1 is marked completed");
+    assert.equal(durableRow.textContent.includes("old-result"), true, "durable call_1 receives its own result");
+
+    // Now call_2 completes with its own result.
+    watch.pushEvent({ type: "tool_update", seq: 14, callId: "call_2", tool: "read_file", status: "completed", summary: "new-result" });
+    await settle();
+    assert.equal(liveBubble.textContent.includes("completed"), true, "live call_2 is marked completed by its own update");
+    assert.equal(liveBubble.textContent.includes("new-result"), true, "live call_2 receives its own result");
+    assert.equal(durableRow.textContent.includes("new-result"), false, "durable call_1 does not receive call_2's result");
+
+    turns.pushEvent({ type: "done" });
+    turns.close();
+    await sendPromise;
+    await settle();
+  }
+
+  // Part B: local-stream path (before supersession) — an update with a non-matching
+  // callId must not overwrite a running same-name tool call with a different callId.
+  {
+    const env = createEnv();
+    const { ctx, doc, turns } = env;
+    await ctx.loadAgents();
+    await ctx.openAgent("demo");
+    await settle();
+
+    const args2 = '{"path":"plan.md"}';
+    doc.querySelector("#message").value = "local concurrent reads";
+    const sendPromise = doc.querySelector("#send-form").fire("submit", { preventDefault() {} });
+    await settle();
+
+    turns.pushEvent({ type: "tool_call", callId: "call_2", tool: "read_file", summary: args2 });
+    turns.pushEvent({ type: "tool_update", callId: "call_1", tool: "read_file", status: "completed", summary: "other-result" });
+    await settle();
+
+    const localTools = doc.querySelectorAll(".disclosure-tool");
+    assert.equal(localTools.length, 2, "mismatched callId does not hijack call_2 on local stream");
+    const call2Row = localTools.find((el) => el.textContent.includes(args2));
+    assert.ok(call2Row, "local call_2 row exists");
+    assert.equal(call2Row.textContent.includes("running"), true, "local call_2 stays running");
+    assert.equal(call2Row.textContent.includes("other-result"), false, "local call_2 does not receive call_1's result");
+
+    turns.pushEvent({ type: "tool_update", callId: "call_2", tool: "read_file", status: "completed", summary: "live-result" });
+    await settle();
+    const updatedCall2Row = doc.querySelectorAll(".disclosure-tool").find((el) => el.textContent.includes(args2));
+    assert.ok(updatedCall2Row, "updated local call_2 row exists");
+    assert.equal(updatedCall2Row.textContent.includes("completed"), true, "local call_2 completes on its own callId");
+    assert.equal(updatedCall2Row.textContent.includes("live-result"), true, "local call_2 receives its own result");
+
+    turns.pushEvent({ type: "done" });
+    turns.close();
+    await sendPromise;
+    await settle();
+  }
+});

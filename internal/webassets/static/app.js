@@ -774,6 +774,7 @@ function findDurableTailTool(callId, toolName) {
       const match = run.tools.find((t) => t.id === callId);
       if (match) return { tool: match, run };
     }
+    return null;
   }
   if (toolName) {
     const byName = pending.find((t) => t.name === toolName && !t.hasResult);
@@ -969,17 +970,18 @@ function handleWatchEvent(agentId, gen, ev) {
       watchTurnActive = true;
       {
         const lt = liveWatchTurn && liveWatchTurn.li && liveWatchTurn.li.isConnected ? liveWatchTurn : null;
-        let target = lt && ev.callId ? lt.tools.find((t) => t.id === ev.callId) : null;
-        if (!target && lt) {
-          target = lt.tools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
-        }
+        const target = lt
+          ? ev.callId
+            ? lt.tools.find((t) => t.id === ev.callId)
+            : lt.tools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult)
+          : null;
         if (target) {
           target.status = ev.status || "completed";
           target.result = ev.summary || "";
           target.hasResult = true;
           rerenderLiveWatchTools(lt);
         } else {
-          const durable = findDurableTailTool(ev.callId, ev.tool || "tool");
+          const durable = findDurableTailTool(ev.callId, ev.callId ? "" : ev.tool || "tool");
           if (durable) {
             durable.tool.status = ev.status || "completed";
             if (!durable.tool.hasResult && ev.summary) {
@@ -1231,8 +1233,9 @@ function renderTranscriptItems(turns, appendOnly) {
   };
 
   const attachToolResult = (part) => {
-    // Pair with an unmatched tool call in the active model block (prefer exact ID match across
-    // pending and flushed runs, then fall back to unmatched tool name).
+    // Pair with an unmatched tool call in the active model block: match exact ID
+    // across pending and flushed runs when part.id is present; only fall back to
+    // unmatched tool name when part.id is absent.
     if (part.id) {
       const match = pendingTools.find((t) => t.id === part.id && !t.hasResult);
       if (match) {
@@ -1250,8 +1253,7 @@ function renderTranscriptItems(turns, appendOnly) {
           return;
         }
       }
-    }
-    if (part.name) {
+    } else if (part.name) {
       const match = pendingTools.find((t) => t.name === part.name && !t.hasResult);
       if (match) {
         match.result = part.detail || "";
@@ -2231,10 +2233,9 @@ $("#send-form").addEventListener("submit", async (e) => {
           }
           break;
         case "tool_update": {
-          let target = ev.callId ? liveTools.find((t) => t.id === ev.callId) : null;
-          if (!target) {
-            target = liveTools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
-          }
+          const target = ev.callId
+            ? liveTools.find((t) => t.id === ev.callId)
+            : liveTools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
           if (target) {
             target.status = ev.status || "completed";
             target.result = ev.summary || "";
