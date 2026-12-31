@@ -1158,3 +1158,51 @@ test("casual timestamp tap, keyboard, counting, and shared ticker work", async (
   await widget.fire("blur", {});
   assert.equal(widget.getAttribute("data-open"), "false");
 });
+
+
+test("casual timestamps allow selection and keep tooltips in the viewport", async () => {
+  const { ctx, doc } = createEnv();
+  const code = doc.createElement("pre");
+  code.className = "code-block";
+  code.style.overflow = "auto";
+  doc.body.appendChild(code);
+  const original = "2026-12-30T16:00:00Z";
+  ctx.renderInline(code, original);
+  const widget = code.querySelector(".casual-time");
+  assert.equal(widget.tagName, "SPAN");
+  assert.equal(widget.getAttribute("role"), "button");
+  assert.equal(widget.getAttribute("tabindex"), "0");
+
+  let selecting = true;
+  doc.getSelection = () => ({
+    isCollapsed: !selecting,
+    toString: () => selecting ? "selected text" : "",
+  });
+  await widget.fire("click", {});
+  assert.equal(widget.getAttribute("data-open"), "false");
+  selecting = false;
+  await widget.fire("click", {});
+  assert.equal(widget.getAttribute("data-open"), "true");
+
+  ctx.window.innerWidth = 390;
+  ctx.window.innerHeight = 640;
+  widget.getBoundingClientRect = () => ({ left: 370, right: 389, top: 0, bottom: 20, width: 19, height: 20 });
+  const tip = ctx.ensureCasualTooltip();
+  tip.getBoundingClientRect = () => ({ width: 374, height: 32 });
+  ctx.setCasualOpen(widget, true);
+  assert.equal(tip.parentNode, doc.body);
+  assert.equal(tip.hidden, false);
+  assert.equal(tip.style.left, "8px");
+  assert.ok(parseFloat(tip.style.top) >= 8);
+  assert.notEqual(tip.parentNode, code);
+
+  tip.getBoundingClientRect = () => ({ width: 100, height: 32 });
+  widget.getBoundingClientRect = () => ({ left: 20, right: 40, top: 100, bottom: 120, width: 20, height: 20 });
+  ctx.positionCasualTooltip(widget, tip);
+  assert.equal(tip.style.left, "20px");
+  assert.equal(tip.style.top, "124px");
+
+  const css = fs.readFileSync(path.join(here, "static", "style.css"), "utf8");
+  assert.match(css, /\.casual-time\s*\{[^}]*display:\s*inline;/s);
+  assert.match(css, /\.casual-time-tooltip\s*\{[^}]*position:\s*fixed;/s);
+});

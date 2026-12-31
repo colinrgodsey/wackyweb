@@ -1780,10 +1780,9 @@ button {
 }
 
 
-/* Display-only relative timestamps. The original datetime remains the button text. */
+/* Display-only relative timestamps. Original datetime remains inline text. */
 .casual-time {
-  position: relative;
-  display: inline-block;
+  display: inline;
   padding: 0;
   border: 0;
   background: transparent;
@@ -1792,15 +1791,14 @@ button {
   cursor: pointer;
   text-decoration: underline dotted;
 }
-.casual-time::after {
-  content: attr(data-tooltip);
-  display: none;
-  position: absolute;
-  bottom: calc(100% + 4px);
-  left: 0;
-  z-index: 1000;
-  width: max-content;
-  max-width: min(320px, 80vw);
+.casual-time:focus {
+  outline: 2px solid Highlight;
+  outline-offset: 2px;
+}
+.casual-time-tooltip {
+  position: fixed;
+  z-index: 10000;
+  max-width: calc(100vw - 16px);
   padding: 4px 6px;
   border: 1px solid GrayText;
   border-radius: 4px;
@@ -1813,6 +1811,6 @@ button {
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
   pointer-events: none;
 }
-.casual-time[data-open="true"]::after {
-  display: block;
+.casual-time-tooltip[hidden] {
+  display: none;
 }

@@ -283,6 +283,9 @@ function busySinceFor(id) {
 
 const CASUAL_TIME_CUTOFF_MS = 10 * 60 * 60 * 1000;
 let casualTimeTimer = null;
+let casualTooltipEl = null;
+let casualTooltipOwner = null;
+let casualTooltipListeners = false;
 
 // Shared by casual timestamps and the Busy tooltip. Zero units are omitted.
 function formatDurationWords(deltaMs) {
@@ -323,12 +326,110 @@ function formatBusyTooltip(sinceISO) {
   return "Busy for " + formatDurationWords(delta);
 }
 
+function casualSelectionActive(el) {
+  let selection = null;
+  if (typeof window.getSelection === "function") selection = window.getSelection();
+  if (!selection && typeof document.getSelection === "function") selection = document.getSelection();
+  if (!selection || selection.isCollapsed) return false;
+  if (typeof selection.containsNode === "function") return selection.containsNode(el, true);
+  if (selection.rangeCount > 0 && typeof selection.getRangeAt === "function") {
+    const range = selection.getRangeAt(0);
+    if (range && typeof range.intersectsNode === "function") return range.intersectsNode(el);
+  }
+  return typeof selection.toString === "function" && selection.toString().length > 0;
+}
+
+function ensureCasualTooltipListeners() {
+  if (casualTooltipListeners) return;
+  casualTooltipListeners = true;
+  const reposition = () => {
+    if (!casualTooltipOwner || !casualTooltipEl || casualTooltipEl.hidden) return;
+    if (!casualTooltipOwner.isConnected) hideCasualTooltip();
+    else positionCasualTooltip(casualTooltipOwner, casualTooltipEl);
+  };
+  window.addEventListener("resize", reposition);
+  window.addEventListener("scroll", reposition, true);
+}
+
+function ensureCasualTooltip() {
+  if (casualTooltipEl) return casualTooltipEl;
+  casualTooltipEl = document.createElement("div");
+  casualTooltipEl.id = "casual-time-tooltip";
+  casualTooltipEl.className = "casual-time-tooltip";
+  casualTooltipEl.setAttribute("role", "tooltip");
+  casualTooltipEl.hidden = true;
+  document.body.appendChild(casualTooltipEl);
+  ensureCasualTooltipListeners();
+  return casualTooltipEl;
+}
+
+function hideCasualTooltip() {
+  if (!casualTooltipEl) return;
+  const owner = casualTooltipOwner;
+  if (owner) {
+    owner.removeAttribute("aria-describedby");
+    owner.setAttribute("data-open", "false");
+    owner.setAttribute("aria-expanded", "false");
+  }
+  casualTooltipOwner = null;
+  casualTooltipEl.hidden = true;
+}
+
+function positionCasualTooltip(el, tip) {
+  if (!el || !tip) return;
+  if (!el.isConnected) {
+    hideCasualTooltip();
+    return;
+  }
+  const margin = 8;
+  const viewportWidth = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 390;
+  const viewportHeight = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 800;
+  const maxWidth = Math.max(0, viewportWidth - margin * 2);
+  tip.style.maxWidth = maxWidth + "px";
+  const ownerRect = typeof el.getBoundingClientRect === "function"
+    ? el.getBoundingClientRect()
+    : { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 };
+  const tipRect = typeof tip.getBoundingClientRect === "function"
+    ? tip.getBoundingClientRect()
+    : { width: 0, height: 0 };
+  const estimatedWidth = tipRect.width || Math.min(maxWidth, Math.max(120, (tip.textContent || "").length * 7 + 16));
+  const width = Math.min(estimatedWidth, maxWidth);
+  const height = tipRect.height || 32;
+  let left = ownerRect.left;
+  let top = ownerRect.bottom + 4;
+  if (left + width > viewportWidth - margin) left = viewportWidth - margin - width;
+  if (left < margin) left = margin;
+  if (top + height > viewportHeight - margin) top = ownerRect.top - height - 4;
+  if (top < margin) top = margin;
+  tip.style.left = left + "px";
+  tip.style.top = top + "px";
+}
+
+function showCasualTooltip(el) {
+  const tip = ensureCasualTooltip();
+  if (casualTooltipOwner && casualTooltipOwner !== el) casualTooltipOwner.removeAttribute("aria-describedby");
+  casualTooltipOwner = el;
+  tip.textContent = el.getAttribute("data-tooltip") || "";
+  tip.hidden = false;
+  el.setAttribute("aria-describedby", tip.id);
+  positionCasualTooltip(el, tip);
+}
+
 function setCasualOpen(el, open) {
   el.setAttribute("data-open", open ? "true" : "false");
   el.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) showCasualTooltip(el);
+  else if (casualTooltipOwner === el) hideCasualTooltip();
 }
 
 function toggleCasualTime(el) {
+  if (casualSelectionActive(el)) {
+    for (const other of document.querySelectorAll(".casual-time")) {
+      other.setAttribute("data-pinned", "false");
+      setCasualOpen(other, false);
+    }
+    return;
+  }
   const pinned = el.getAttribute("data-pinned") === "true";
   for (const other of document.querySelectorAll(".casual-time")) {
     if (other === el) continue;
@@ -355,12 +456,20 @@ function updateCasualTimes() {
     el.setAttribute("data-tooltip", tooltip);
     el.setAttribute("aria-label", el.textContent + " — " + tooltip);
   }
+  if (casualTooltipOwner && casualTooltipEl && !casualTooltipEl.hidden) {
+    if (!casualTooltipOwner.isConnected) hideCasualTooltip();
+    else {
+      casualTooltipEl.textContent = casualTooltipOwner.getAttribute("data-tooltip") || "";
+      positionCasualTooltip(casualTooltipOwner, casualTooltipEl);
+    }
+  }
 }
 
 function makeCasualTime(original, timestamp, now = Date.now()) {
-  const el = document.createElement("button");
-  el.type = "button";
+  const el = document.createElement("span");
   el.className = "casual-time";
+  el.setAttribute("role", "button");
+  el.setAttribute("tabindex", "0");
   el.setAttribute("data-timestamp", String(timestamp));
   el.setAttribute("data-open", "false");
   el.setAttribute("data-pinned", "false");
@@ -371,12 +480,14 @@ function makeCasualTime(original, timestamp, now = Date.now()) {
   el.appendChild(document.createTextNode(original));
 
   el.addEventListener("mouseenter", () => {
-    if (el.getAttribute("data-pinned") !== "true") setCasualOpen(el, true);
+    if (!casualSelectionActive(el) && el.getAttribute("data-pinned") !== "true") setCasualOpen(el, true);
   });
   el.addEventListener("mouseleave", () => {
     if (el.getAttribute("data-pinned") !== "true") setCasualOpen(el, false);
   });
-  el.addEventListener("focus", () => setCasualOpen(el, true));
+  el.addEventListener("focus", () => {
+    if (!casualSelectionActive(el)) setCasualOpen(el, true);
+  });
   el.addEventListener("blur", () => {
     if (el.getAttribute("data-pinned") !== "true") setCasualOpen(el, false);
   });
