@@ -1206,3 +1206,28 @@ test("casual timestamps allow selection and keep tooltips in the viewport", asyn
   assert.match(css, /\.casual-time\s*\{[^}]*display:\s*inline;/s);
   assert.match(css, /\.casual-time-tooltip\s*\{[^}]*position:\s*fixed;/s);
 });
+
+
+test("outside tap closes a pinned casual tooltip at 390px", async () => {
+  const { ctx, doc } = createEnv();
+  ctx.window.innerWidth = 390;
+  ctx.window.innerHeight = 640;
+  const p = doc.createElement("p");
+  doc.body.appendChild(p);
+  ctx.renderInline(p, "2026-12-30T16:00:00Z");
+  const widget = p.querySelector(".casual-time");
+  await widget.fire("click", {});
+  assert.equal(widget.getAttribute("data-open"), "true");
+  const tip = doc.querySelector("#casual-time-tooltip");
+  assert.equal(tip.hidden, false);
+
+  const outside = doc.createElement("div");
+  doc.body.appendChild(outside);
+  await doc.body.fire("click", { target: outside });
+  assert.equal(widget.getAttribute("data-open"), "false");
+  assert.equal(widget.getAttribute("data-pinned"), "false");
+  assert.equal(tip.hidden, true);
+
+  await widget.fire("click", {});
+  assert.equal(widget.getAttribute("data-open"), "true");
+});

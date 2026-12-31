@@ -339,6 +339,23 @@ function casualSelectionActive(el) {
   return typeof selection.toString === "function" && selection.toString().length > 0;
 }
 
+function casualEventInsideTimestamp(target) {
+  let node = target;
+  while (node) {
+    if (node.nodeType === 1 && node.classList && node.classList.contains("casual-time")) return true;
+    node = node.parentNode;
+  }
+  return false;
+}
+
+function handleCasualOutsideClick(event) {
+  if (casualEventInsideTimestamp(event.target) || event.target === casualTooltipEl) return;
+  for (const el of document.querySelectorAll(".casual-time")) {
+    el.setAttribute("data-pinned", "false");
+    setCasualOpen(el, false);
+  }
+}
+
 function ensureCasualTooltipListeners() {
   if (casualTooltipListeners) return;
   casualTooltipListeners = true;
@@ -349,6 +366,7 @@ function ensureCasualTooltipListeners() {
   };
   window.addEventListener("resize", reposition);
   window.addEventListener("scroll", reposition, true);
+  document.body.addEventListener("click", handleCasualOutsideClick);
 }
 
 function ensureCasualTooltip() {
