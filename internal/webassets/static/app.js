@@ -281,20 +281,213 @@ function busySinceFor(id) {
   return "";
 }
 
+const CASUAL_TIME_CUTOFF_MS = 10 * 60 * 60 * 1000;
+let casualTimeTimer = null;
+
+// Shared by casual timestamps and the Busy tooltip. Zero units are omitted.
+function formatDurationWords(deltaMs) {
+  if (!Number.isFinite(deltaMs) || deltaMs <= 0) return "just now";
+  const secs = Math.floor(deltaMs / 1000);
+  if (secs < 60) return secs + "s";
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) {
+    const rem = secs % 60;
+    return mins + "m" + (rem > 0 ? " " + rem + "s" : "");
+  }
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return hrs + "h" + (rem > 0 ? " " + rem + "m" : "");
+}
+
+function ordinaryDateTimeText(timestamp, timeZone, locale) {
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return "";
+  return date.toLocaleString(locale || undefined, timeZone ? { timeZone } : undefined);
+}
+
+function casualTimeTooltipText(timestamp, now = Date.now(), timeZone, locale) {
+  if (!Number.isFinite(timestamp)) return "";
+  if (now - timestamp >= CASUAL_TIME_CUTOFF_MS) {
+    return ordinaryDateTimeText(timestamp, timeZone, locale);
+  }
+  const words = formatDurationWords(now - timestamp);
+  return words === "just now" ? words : words + " ago";
+}
+
 function formatBusyTooltip(sinceISO) {
   if (!sinceISO) return "Busy";
   const ts = Date.parse(sinceISO);
   if (!Number.isFinite(ts)) return "Busy";
-  const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (secs < 5) return "Busy";
-  if (secs < 60) return "Busy for " + secs + "s";
-  const mins = Math.floor(secs / 60);
-  if (mins < 60) return "Busy for " + mins + "m";
-  const hrs = Math.floor(mins / 60);
-  const rem = mins % 60;
-  return "Busy for " + hrs + "h" + (rem > 0 ? " " + rem + "m" : "");
+  const delta = Date.now() - ts;
+  if (delta < 5000) return "Busy";
+  return "Busy for " + formatDurationWords(delta);
 }
 
+function setCasualOpen(el, open) {
+  el.setAttribute("data-open", open ? "true" : "false");
+  el.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function toggleCasualTime(el) {
+  const pinned = el.getAttribute("data-pinned") === "true";
+  for (const other of document.querySelectorAll(".casual-time")) {
+    if (other === el) continue;
+    other.setAttribute("data-pinned", "false");
+    setCasualOpen(other, false);
+  }
+  el.setAttribute("data-pinned", pinned ? "false" : "true");
+  setCasualOpen(el, !pinned);
+}
+
+function ensureCasualTimeTicker() {
+  if (casualTimeTimer !== null) return casualTimeTimer;
+  casualTimeTimer = setInterval(() => {
+    if (!document.hidden) updateCasualTimes();
+  }, 1000);
+  return casualTimeTimer;
+}
+
+function updateCasualTimes() {
+  const now = Date.now();
+  for (const el of document.querySelectorAll(".casual-time")) {
+    const timestamp = Number(el.getAttribute("data-timestamp"));
+    const tooltip = casualTimeTooltipText(timestamp, now);
+    el.setAttribute("data-tooltip", tooltip);
+    el.setAttribute("aria-label", el.textContent + " — " + tooltip);
+  }
+}
+
+function makeCasualTime(original, timestamp, now = Date.now()) {
+  const el = document.createElement("button");
+  el.type = "button";
+  el.className = "casual-time";
+  el.setAttribute("data-timestamp", String(timestamp));
+  el.setAttribute("data-open", "false");
+  el.setAttribute("data-pinned", "false");
+  el.setAttribute("aria-expanded", "false");
+  const tooltip = casualTimeTooltipText(timestamp, now);
+  el.setAttribute("data-tooltip", tooltip);
+  el.setAttribute("aria-label", original + " — " + tooltip);
+  el.appendChild(document.createTextNode(original));
+
+  el.addEventListener("mouseenter", () => {
+    if (el.getAttribute("data-pinned") !== "true") setCasualOpen(el, true);
+  });
+  el.addEventListener("mouseleave", () => {
+    if (el.getAttribute("data-pinned") !== "true") setCasualOpen(el, false);
+  });
+  el.addEventListener("focus", () => setCasualOpen(el, true));
+  el.addEventListener("blur", () => {
+    if (el.getAttribute("data-pinned") !== "true") setCasualOpen(el, false);
+  });
+  el.addEventListener("click", () => toggleCasualTime(el));
+  el.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      el.setAttribute("data-pinned", "false");
+      setCasualOpen(el, false);
+      return;
+    }
+    if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+      if (event.preventDefault) event.preventDefault();
+      toggleCasualTime(el);
+    }
+  });
+  ensureCasualTimeTicker();
+  return el;
+}
+
+function parseDateCandidate(candidate) {
+  const text = String(candidate || "").trim();
+  if (!text) return null;
+  const months = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+  const validDay = (year, month, day) => {
+    const check = new Date(Date.UTC(year, month - 1, day));
+    return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day;
+  };
+
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ]|$)/);
+  if (iso && !validDay(Number(iso[1]), Number(iso[2]), Number(iso[3]))) return null;
+
+  const current = text.match(/^[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(AM|PM)\s+([A-Za-z]{2,5})\s+(\d{4})$/i);
+  if (current) {
+    const month = months[current[1].toLowerCase()];
+    const day = Number(current[2]);
+    const hour = Number(current[3]);
+    const minute = Number(current[4]);
+    const second = Number(current[5]);
+    const year = Number(current[8]);
+    if (!month || !validDay(year, month, day) || hour < 1 || hour > 12 || minute > 59 || second > 59) return null;
+    const zone = current[7].toUpperCase();
+    const offsets = { UTC: 0, GMT: 0, MST: -420, MDT: -360, PST: -480, PDT: -420, CST: -360, CDT: -300, EST: -300, EDT: -240 };
+    if (Object.prototype.hasOwnProperty.call(offsets, zone)) {
+      const hour24 = (hour % 12) + (current[6].toUpperCase() === "PM" ? 12 : 0);
+      return Date.UTC(year, month - 1, day, hour24, minute, second) - offsets[zone] * 60000;
+    }
+  }
+
+  const rfc = text.match(/^[A-Za-z]{3},?\s+(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+(UTC|GMT|[+-]\d{4})$/i);
+  if (rfc) {
+    const day = Number(rfc[1]);
+    const month = months[rfc[2].toLowerCase()];
+    const year = Number(rfc[3]);
+    if (!month || !validDay(year, month, day) || Number(rfc[4]) > 23 || Number(rfc[5]) > 59 || Number(rfc[6]) > 59) return null;
+  }
+
+  const timestamp = Date.parse(text);
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
+function findDateTimes(text) {
+  const src = String(text || "");
+  const candidates = [];
+  const add = (index, original) => {
+    const timestamp = parseDateCandidate(original);
+    if (timestamp !== null) candidates.push({ index, length: original.length, timestamp });
+  };
+  let match;
+
+  const currentRe = /\[Current datetime:\s*([^\]\n]+?)\s*\]/gi;
+  while ((match = currentRe.exec(src)) !== null) {
+    const original = match[1];
+    add(match.index + match[0].indexOf(original), original);
+  }
+
+  const isoRe = /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:\s?(?:Z|UTC|GMT|[+-]\d{2}:?\d{2}))?(?![A-Za-z0-9])/gi;
+  while ((match = isoRe.exec(src)) !== null) add(match.index, match[0]);
+
+  const namedRe = /\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{1,2}:\d{2}:\d{2}\s+(?:AM|PM)\s+[A-Za-z]{2,5}\s+\d{4}\b/gi;
+  while ((match = namedRe.exec(src)) !== null) add(match.index, match[0]);
+
+  const rfcRe = /\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+(?:UTC|GMT|[+-]\d{4})\b/gi;
+  while ((match = rfcRe.exec(src)) !== null) add(match.index, match[0]);
+
+  candidates.sort((a, b) => a.index - b.index);
+  const result = [];
+  let end = -1;
+  for (const candidate of candidates) {
+    if (candidate.index < end) continue;
+    result.push(candidate);
+    end = candidate.index + candidate.length;
+  }
+  return result;
+}
+
+function appendTextWithCasualTimes(parent, text) {
+  const src = String(text || "");
+  if (!src) return;
+  const matches = findDateTimes(src);
+  if (matches.length === 0) {
+    parent.appendChild(document.createTextNode(src));
+    return;
+  }
+  let last = 0;
+  for (const match of matches) {
+    if (match.index > last) parent.appendChild(document.createTextNode(src.slice(last, match.index)));
+    parent.appendChild(makeCasualTime(src.slice(match.index, match.index + match.length), match.timestamp));
+    last = match.index + match.length;
+  }
+  if (last < src.length) parent.appendChild(document.createTextNode(src.slice(last)));
+}
 function applyRowBusyState(row, agentInfo) {
   const id = row.dataset.agentId;
   const dot = row.querySelector(".status-dot");
@@ -1064,7 +1257,7 @@ function makeDisclosure(kind, title, preview, bodyText, mono) {
 
   const body = document.createElement(mono ? "pre" : "div");
   body.className = "disc-body" + (mono ? " disc-mono" : "");
-  body.textContent = bodyText || "(no details)";
+  appendTextWithCasualTimes(body, bodyText || "(no details)");
   details.appendChild(body);
   return details;
 }
@@ -1102,7 +1295,7 @@ function makeToolCallDisclosure(tool) {
     lbl.textContent = "Arguments";
     const pre = document.createElement("pre");
     pre.className = "tool-section-pre";
-    pre.textContent = tool.args;
+    appendTextWithCasualTimes(pre, tool.args);
     details.appendChild(lbl);
     details.appendChild(pre);
   }
@@ -1112,7 +1305,7 @@ function makeToolCallDisclosure(tool) {
     lbl.textContent = "Result";
     const pre = document.createElement("pre");
     pre.className = "tool-section-pre";
-    pre.textContent = tool.result;
+    appendTextWithCasualTimes(pre, tool.result);
     details.appendChild(lbl);
     details.appendChild(pre);
   }
@@ -1311,13 +1504,13 @@ function renderTranscriptItems(turns, appendOnly) {
         if (textBits.length > 0) {
           const bubble = document.createElement("div");
           bubble.className = "user-bubble";
-          bubble.textContent = textBits.join("\n");
+          appendTextWithCasualTimes(bubble, textBits.join("\n"));
           li.appendChild(bubble);
         }
       } else if (turn.text) {
         const bubble = document.createElement("div");
         bubble.className = "user-bubble";
-        bubble.textContent = turn.text;
+        appendTextWithCasualTimes(bubble, turn.text);
         li.appendChild(bubble);
       }
       if (li.childElementCount > 0) insertTranscriptNode(li);
@@ -1380,7 +1573,7 @@ function appendUserBubble(text, optimistic) {
   if (optimistic) li.dataset.optimistic = "1";
   const bubble = document.createElement("div");
   bubble.className = "user-bubble";
-  bubble.textContent = text;
+  appendTextWithCasualTimes(bubble, text);
   li.appendChild(bubble);
   $("#transcript").appendChild(li);
   scrollTranscriptToBottom();
@@ -1405,7 +1598,7 @@ function appendNote(text, optimistic = false) {
   const li = document.createElement("li");
   li.className = "turn-note";
   if (optimistic) li.dataset.optimistic = "1";
-  li.textContent = text;
+  appendTextWithCasualTimes(li, text);
   $("#transcript").appendChild(li);
   scrollTranscriptToBottom();
 }
@@ -1886,7 +2079,7 @@ function renderExpandedTextBox(slot, agentId, entryId, text, meta) {
       const pre = document.createElement("pre");
       pre.className = "code-block";
       const code = document.createElement("code");
-      code.textContent = visibleText;
+      appendTextWithCasualTimes(code, visibleText);
       pre.appendChild(code);
       body.appendChild(pre);
     }
@@ -2019,7 +2212,7 @@ function renderProse(container, src) {
       const pre = document.createElement("pre");
       pre.className = "code-block";
       const code = document.createElement("code");
-      code.textContent = codeLines.join("\n");
+      appendTextWithCasualTimes(code, codeLines.join("\n"));
       pre.appendChild(code);
       container.appendChild(pre);
       continue;
@@ -2097,26 +2290,26 @@ function renderInline(parent, text) {
   let m;
   while ((m = re.exec(text)) !== null) {
     if (m.index > last) {
-      parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      appendTextWithCasualTimes(parent, text.slice(last, m.index));
     }
     const tok = m[0];
     if (tok.startsWith("`")) {
       const el = document.createElement("code");
-      el.textContent = tok.slice(1, -1);
+      appendTextWithCasualTimes(el, tok.slice(1, -1));
       parent.appendChild(el);
     } else if (tok.startsWith("**")) {
       const el = document.createElement("strong");
-      el.textContent = tok.slice(2, -2);
+      appendTextWithCasualTimes(el, tok.slice(2, -2));
       parent.appendChild(el);
     } else {
       const el = document.createElement("em");
-      el.textContent = tok.slice(1, -1);
+      appendTextWithCasualTimes(el, tok.slice(1, -1));
       parent.appendChild(el);
     }
     last = re.lastIndex;
   }
   if (last < text.length) {
-    parent.appendChild(document.createTextNode(text.slice(last)));
+    appendTextWithCasualTimes(parent, text.slice(last));
   }
 }
 

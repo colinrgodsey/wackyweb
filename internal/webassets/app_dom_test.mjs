@@ -1063,3 +1063,98 @@ test("same-name concurrent tool updates match by exact callId across durable, li
     await settle();
   }
 });
+
+
+test("casual timestamp wording handles boundaries, future times, and invalid input", () => {
+  const { ctx } = createEnv();
+  const now = Date.parse("2026-12-30T16:00:00Z");
+  assert.equal(ctx.formatDurationWords(42_000), "42s");
+  assert.equal(ctx.casualTimeTooltipText(now - 42_000, now), "42s ago");
+  assert.equal(ctx.casualTimeTooltipText(now - 60_000, now), "1m ago");
+  assert.equal(ctx.casualTimeTooltipText(now - (5 * 60 + 12) * 1000, now), "5m 12s ago");
+  assert.equal(ctx.casualTimeTooltipText(now - 60 * 60 * 1000, now), "1h ago");
+  assert.equal(ctx.casualTimeTooltipText(now - (3 * 60 + 5) * 60 * 1000, now), "3h 5m ago");
+  assert.equal(ctx.casualTimeTooltipText(now + 1000, now), "just now");
+  assert.equal(ctx.casualTimeTooltipText(NaN, now), "");
+  const ordinary = ctx.casualTimeTooltipText(now - 10 * 60 * 60 * 1000, now, "UTC", "en-US");
+  assert.equal(ordinary, ctx.ordinaryDateTimeText(now - 10 * 60 * 60 * 1000, "UTC", "en-US"));
+  assert.equal(ordinary.includes("ago"), false);
+});
+
+test("casual timestamps preserve text, reject invalid dates, and honor time zones", () => {
+  const { ctx, doc } = createEnv();
+  const invalid = "[Current datetime: not-a-date]";
+  const p = doc.createElement("p");
+  ctx.renderInline(p, invalid);
+  assert.equal(p.textContent, invalid);
+  assert.equal(p.querySelectorAll(".casual-time").length, 0);
+
+  const ts = Date.UTC(2026, 0, 2, 3, 4, 5);
+  const utc = ctx.ordinaryDateTimeText(ts, "UTC", "en-US");
+  const tokyo = ctx.ordinaryDateTimeText(ts, "Asia/Tokyo", "en-US");
+  assert.notEqual(utc, tokyo);
+  assert.match(utc, /2026/);
+  assert.match(tokyo, /2026/);
+
+  const now = Date.parse("2026-12-30T16:00:00Z");
+  const original = `[Current datetime: ${new Date(now - 42_000).toISOString()}]`;
+  const q = doc.createElement("p");
+  ctx.renderInline(q, original);
+  assert.equal(q.textContent, original);
+  assert.equal(q.querySelectorAll(".casual-time").length, 1);
+
+  const human = "[Current datetime: Wed Dec 30 04:29:24 PM MST 2026]";
+  const r = doc.createElement("p");
+  ctx.renderInline(r, human);
+  assert.equal(r.textContent, human);
+  assert.equal(r.querySelectorAll(".casual-time").length, 1);
+
+  const invalidCalendar = "2026-02-30T10:00:00Z";
+  const bad = doc.createElement("p");
+  ctx.renderInline(bad, invalidCalendar);
+  assert.equal(bad.textContent, invalidCalendar);
+  assert.equal(bad.querySelectorAll(".casual-time").length, 0);
+});
+
+test("casual timestamp tap, keyboard, counting, and shared ticker work", async () => {
+  const { ctx, doc } = createEnv();
+  let now = Date.parse("2026-12-30T16:00:00Z");
+  class FakeDate extends Date {
+    static now() { return now; }
+  }
+  ctx.Date = FakeDate;
+  const p = doc.createElement("p");
+  doc.body.appendChild(p);
+  const original = new Date(now - 42_000).toISOString();
+  ctx.renderInline(p, original);
+  const widget = p.querySelector(".casual-time");
+  assert.ok(widget);
+  assert.equal(widget.getAttribute("data-tooltip"), "42s ago");
+  const timer = ctx.ensureCasualTimeTicker();
+  assert.notEqual(timer, null);
+  const second = doc.createElement("p");
+  doc.body.appendChild(second);
+  ctx.renderInline(second, original);
+  assert.equal(ctx.ensureCasualTimeTicker(), timer);
+  assert.equal(ctx.formatBusyTooltip(new Date(now - 60_000).toISOString()), "Busy for 1m");
+  await widget.fire("mouseenter", {});
+  assert.equal(widget.getAttribute("data-open"), "true");
+  await widget.fire("mouseleave", {});
+  assert.equal(widget.getAttribute("data-open"), "false");
+
+  await widget.fire("click", {});
+  assert.equal(widget.getAttribute("data-open"), "true");
+  now += 1000;
+  ctx.updateCasualTimes();
+  assert.equal(widget.getAttribute("data-tooltip"), "43s ago");
+  await widget.fire("keydown", { key: "Enter", preventDefault() {} });
+  assert.equal(widget.getAttribute("data-open"), "false");
+  await widget.fire("keydown", { key: " ", preventDefault() {} });
+  assert.equal(widget.getAttribute("data-open"), "true");
+  await widget.fire("keydown", { key: "Escape", preventDefault() {} });
+  assert.equal(widget.getAttribute("data-open"), "false");
+  await widget.fire("focus", {});
+  assert.equal(widget.getAttribute("data-open"), "true");
+  await widget.fire("blur", {});
+  assert.equal(widget.getAttribute("data-open"), "false");
+});
