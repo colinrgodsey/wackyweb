@@ -19,6 +19,8 @@ let busyPollInFlight = false;
 let isLoggedIn = false;
 let localStreamAgent = null;
 let localTurns = new Map(); // job_id -> per-job local state
+let waitingJobs = new Map(); // job_id (or "pending:N") -> {agentId, message, ahead, withdrawable, jobId}
+let startedOrder = []; // job_ids in the order their turns started
 let sendChain = Promise.resolve(); // serializes POSTs so quick sends stay in order
 let localStreamHasText = false;
 let localStreamSince = "";
@@ -737,6 +739,7 @@ async function pollBusy() {
     const prevServerBusy = !!(watched && Object.prototype.hasOwnProperty.call(busyAgents, watched));
     const nextServerBusy = !!(watched && Object.prototype.hasOwnProperty.call(nextBusy, watched));
     busyAgents = nextBusy;
+    updateComposer();
     if (watched && prevServerBusy && !nextServerBusy) {
       // Lock released: clear any lingering in-flight watch typing state (e.g. cancelled/errored external turn).
       watchTurnActive = false;
@@ -884,9 +887,9 @@ function updateAgentTurnCount(agentId, count) {
   }
 }
 
-// restoreWaitingJobs re-renders messages that are waiting in wackypub's
-// line (or already running) for this agent, so a reload or a second
-// browser sees them with their text and state.
+// restoreWaitingJobs draws waiting messages into the waiting block
+// (never the transcript) so a stored turn cannot remove them. A job
+// that later starts moves into the transcript like a page-sent one.
 async function restoreWaitingJobs(id, gen, signal) {
   try {
     const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/waiting", { credentials: "same-origin" });
@@ -894,51 +897,35 @@ async function restoreWaitingJobs(id, gen, signal) {
     const body = await res.json();
     if (currentAgent !== id || historyGen !== gen) return;
     for (const job of body.jobs || []) {
-      // A running job's message is already in session history; only
-      // waiting jobs get a bubble here.
       if (job.state !== "waiting") continue;
-      appendUserBubble(job.message, true);
-      const note = document.createElement("li");
-      note.className = "turn-note queued-note";
-      const label = document.createElement("span");
-      note.appendChild(label);
-      let withdrawBtn = null;
-      const setLabel = (ahead, state) => {
-        label.textContent = state === "running" || ahead < 0
-          ? "Running"
-          : ahead > 0 ? "Queued — " + ahead + " ahead" : "Queued — agent busy";
-        if (withdrawBtn && state === "running") withdrawBtn.hidden = true;
-      };
-      setLabel(job.ahead ?? -1, job.state);
-      if (body.signalSupported && job.state === "waiting") {
-        withdrawBtn = document.createElement("button");
-        withdrawBtn.type = "button";
-        withdrawBtn.className = "withdraw-button";
-        withdrawBtn.textContent = "Withdraw";
-        withdrawBtn.addEventListener("click", async () => {
-          const del = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id), {
-            method: "DELETE",
-            credentials: "same-origin",
-          });
-          if (del.ok) note.remove();
-        });
-        note.appendChild(withdrawBtn);
-      }
-      $("#transcript").appendChild(note);
-      scrollTranscriptToBottom();
-      // Follow the job's live stream so the note updates and clears
-      // when the turn starts or finishes.
+      setWaitingJob(job.job_id, {
+        agentId: id,
+        message: job.message,
+        ahead: job.ahead || 0,
+        withdrawable: !!body.signalSupported,
+        jobId: job.job_id,
+      });
       (async () => {
         try {
-          const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id) + "/events", { credentials: "same-origin", signal });
-          if (!res.ok || !res.body) return;
-          await readEvents(res.body, (ev) => {
-            if (ev.type === "waiting") setLabel(ev.ahead || 0, "waiting");
-            else if (ev.type === "started" || ev.type === "text" || ev.type === "tool_call" || ev.type === "tool_update" || ev.type === "warning") setLabel(-1, "running");
-            else if (ev.type === "done" || ev.type === "cancelled" || ev.type === "error" || ev.type === "withdrawn") note.remove();
+          const evRes = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id) + "/events", { credentials: "same-origin", signal });
+          if (!evRes.ok || !evRes.body) return;
+          let moved = false;
+          await readEvents(evRes.body, (ev) => {
+            if (ev.type === "waiting") {
+              setWaitingJob(job.job_id, { ahead: ev.ahead || 0 });
+            } else if (ev.type === "started" || ev.type === "text" || ev.type === "tool_call" || ev.type === "tool_update" || ev.type === "warning") {
+              if (!moved) {
+                moved = true;
+                dropWaitingJob(job.job_id);
+                appendUserBubble(job.message, true);
+                appendStreamingModelTurn();
+              }
+            } else if (ev.type === "done" || ev.type === "cancelled" || ev.type === "error" || ev.type === "withdrawn") {
+              dropWaitingJob(job.job_id);
+            }
           });
         } catch {
-          // Stream closed (page/agent changed); the note stays until the next open.
+          // Stream closed (page/agent changed); the row stays until the next open.
         }
       })();
     }
@@ -1177,9 +1164,9 @@ function retireLocalTurnBubble(state) {
   if (state.li) {
     state.li.remove();
   }
+  if (state.activity) state.activity.replaceChildren();
+  if (state.prose) state.prose.replaceChildren();
   state.liveTools.length = 0;
-  state.activity.replaceChildren();
-  state.prose.replaceChildren();
   state.streamText = "";
   localStreamHasText = false;
 }
@@ -1356,15 +1343,31 @@ function handleWatchEvent(agentId, gen, ev) {
       const hasToolCall = parts.some((p) => p.type === "tool_call");
 
       if (turn.role === "user" && !isToolResultOnly) {
+        // A stored user turn means this job has started: drop its
+        // waiting row, and remove only its optimistic transcript
+        // bubble (never the ones of messages still waiting).
+        for (const [key, job] of [...waitingJobs]) {
+          if (job.agentId === agentId && String(job.message || "").trim() === String(turn.text || "").trim()) {
+            dropWaitingJob(key);
+          }
+        }
         for (const el of $("#transcript").querySelectorAll('li.turn-user[data-optimistic="1"]')) {
-          el.remove();
+          if (el.textContent.trim() === String(turn.text || "").trim()) {
+            el.remove();
+            break;
+          }
         }
         watchTurnActive = true;
         pollBusy();
       } else if (turn.role === "model") {
         clearLiveWatchTurn();
-        if (isLocal && activeLocalTurn) {
-          retireLocalTurnBubble(activeLocalTurn);
+        // Retire the oldest unretired local job for this agent (the
+        // one running), not the most recently sent one.
+        for (const st of localTurns.values()) {
+          if (st.agentId === agentId && !st.superseded) {
+            retireLocalTurnBubble(st);
+            break;
+          }
         }
         watchTurnActive = hasToolCall;
         if (!hasToolCall) {
@@ -2586,6 +2589,61 @@ function resizeComposer() {
   ta.style.height = Math.min(ta.scrollHeight, 180) + "px";
 }
 
+// renderWaitingBlock redraws the waiting block from waitingJobs. The
+// block lives below the transcript, so a stored turn can never remove
+// a waiting message; a message moves into the transcript only when
+// its turn starts.
+function renderWaitingBlock() {
+  const block = $("#waiting-block");
+  if (!block) return;
+  block.replaceChildren();
+  let any = false;
+  for (const [key, job] of waitingJobs) {
+    if (job.agentId !== currentAgent) continue;
+    any = true;
+    const li = document.createElement("li");
+    li.className = "turn-user waiting-row";
+    li.dataset.jobKey = key;
+    const bubble = document.createElement("div");
+    bubble.className = "user-bubble";
+    appendTextWithCasualTimes(bubble, job.message);
+    li.appendChild(bubble);
+    const note = document.createElement("li");
+    note.className = "turn-note queued-note";
+    const label = document.createElement("span");
+    label.textContent = job.ahead > 0 ? "Queued — " + job.ahead + " ahead" : "Queued — agent busy";
+    note.appendChild(label);
+    if (job.withdrawable && job.jobId) {
+      const withdraw = document.createElement("button");
+      withdraw.type = "button";
+      withdraw.className = "withdraw-button";
+      withdraw.textContent = "Withdraw";
+      withdraw.addEventListener("click", async () => {
+        const del = await fetch("/api/agents/" + encodeURIComponent(job.agentId) + "/turns/" + encodeURIComponent(job.jobId), {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        if (del.ok) waitingJobs.delete(job.jobId), renderWaitingBlock();
+      });
+      note.appendChild(withdraw);
+    }
+    li.appendChild(note);
+    block.appendChild(li);
+  }
+  block.hidden = !any;
+}
+
+function setWaitingJob(key, patch) {
+  const job = waitingJobs.get(key) || { agentId: currentAgent, message: "", ahead: 0, withdrawable: false, jobId: null };
+  Object.assign(job, patch);
+  waitingJobs.set(key, job);
+  renderWaitingBlock();
+}
+
+function dropWaitingJob(key) {
+  if (waitingJobs.delete(key)) renderWaitingBlock();
+}
+
 // The composer is always usable: sending while a turn runs enqueues
 // the message in the server's line. Stop stays reachable beside Send
 // and stops only the running turn.
@@ -2627,18 +2685,21 @@ $("#send-form").addEventListener("submit", (e) => {
 });
 
 async function doSend(message, agentId) {
-  const userLi = appendUserBubble(message, true);
-  const modelTurn = appendStreamingModelTurn(userLi);
+  const pendingKey = "pending:" + Date.now() + ":" + Math.random().toString(36).slice(2, 8);
+  setWaitingJob(pendingKey, { agentId, message, ahead: 0, withdrawable: false, jobId: null });
   const localState = {
     agentId,
-    li: modelTurn.li,
-    userLi,
-    activity: modelTurn.activity,
-    prose: modelTurn.prose,
+    pendingKey,
+    jobId: null,
+    li: null,
+    userLi: null,
+    activity: null,
+    prose: null,
     liveTools: [],
     streamText: "",
     superseded: false,
     started: false,
+    moved: false,
     ac: new AbortController(),
   };
   activeLocalTurn = localState;
@@ -2647,19 +2708,8 @@ async function doSend(message, agentId) {
   localStreamSince = new Date().toISOString();
   updateComposer();
   updateBusyUI();
-
-  const rerenderLiveTools = () => {
-    modelTurn.activity.replaceChildren();
-    if (localState.liveTools.length > 0) {
-      modelTurn.activity.appendChild(makeToolRunElement(localState.liveTools));
-    }
-  };
-
   const ac = localState.ac;
   streamAbort = ac;
-  let sawTerminal = false;
-  let sawDone = false;
-  let jobId = null;
   try {
     const turnReq = { message };
     if (activePushEndpoint) {
@@ -2678,79 +2728,65 @@ async function doSend(message, agentId) {
     }
     if (!res.ok) {
       appendNote("Request failed (" + res.status + ")", true);
-      sawTerminal = true;
       return;
     }
     const ack = await res.json();
     if (!ack || !ack.job_id) {
       appendNote("Request failed: no job id", true);
-      sawTerminal = true;
       return;
     }
-    jobId = ack.job_id;
-    localTurns.set(jobId, localState);
+    localState.jobId = ack.job_id;
+    localTurns.set(ack.job_id, localState);
+    // Bind the waiting row to the real job so Withdraw works.
+    const job = waitingJobs.get(pendingKey) || { agentId, message, ahead: 0 };
+    waitingJobs.delete(pendingKey);
+    job.jobId = ack.job_id;
+    job.withdrawable = true;
+    waitingJobs.set(ack.job_id, job);
+    renderWaitingBlock();
     consumeEvents(localState, ack.job_id, agentId, message);
-    return;
   } catch (err) {
+    dropWaitingJob(pendingKey);
     if (err.name === "AbortError") {
       if (currentAgent === agentId) appendNote("Cancelled.");
     } else {
       $("#send-error").textContent = "Request failed: " + err.message;
       $("#send-error").hidden = false;
     }
-    if (jobId) localTurns.delete(jobId);
     updateComposer();
     updateBusyUI();
   }
 }
 
 // consumeEvents follows one job's event stream until it ends, then
-// refreshes history. It runs independently of other jobs.
+// refreshes history. It runs independently of other jobs. The message
+// sits in the waiting block until the turn starts, then moves into
+// the transcript (user bubble, then model bubble) in start order.
 async function consumeEvents(localState, jobId, agentId, message) {
-  const modelTurn = { li: localState.li, activity: localState.activity, prose: localState.prose };
   const ac = localState.ac;
   let sawTerminal = false;
   let sawDone = false;
-  let queuedNote = null;
-  const userLi = localState.userLi;
+  const moveToTranscript = () => {
+    if (localState.moved) return;
+    localState.moved = true;
+    localState.started = true;
+    dropWaitingJob(jobId);
+    startedOrder.push(jobId);
+    const userLi = appendUserBubble(message, true);
+    userLi.dataset.jobId = jobId;
+    const modelTurn = appendStreamingModelTurn();
+    localState.userLi = userLi;
+    localState.li = modelTurn.li;
+    localState.activity = modelTurn.activity;
+    localState.prose = modelTurn.prose;
+  };
   const rerenderLiveTools = () => {
-    modelTurn.activity.replaceChildren();
+    localState.activity.replaceChildren();
     if (localState.liveTools.length > 0) {
-      modelTurn.activity.appendChild(makeToolRunElement(localState.liveTools));
+      localState.activity.appendChild(makeToolRunElement(localState.liveTools));
     }
   };
   try {
-    const showQueued = (ahead) => {
-      if (!queuedNote) {
-        queuedNote = document.createElement("li");
-        queuedNote.className = "turn-note queued-note";
-        userLi.insertAdjacentElement("afterend", queuedNote);
-      }
-      queuedNote.replaceChildren();
-      const label = document.createElement("span");
-      label.textContent = ahead > 0 ? "Queued — " + ahead + " ahead" : "Queued — agent busy";
-      queuedNote.appendChild(label);
-      const withdraw = document.createElement("button");
-      withdraw.type = "button";
-      withdraw.className = "withdraw-button";
-      withdraw.textContent = "Withdraw";
-      withdraw.addEventListener("click", async () => {
-        const del = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(jobId), {
-          method: "DELETE",
-          credentials: "same-origin",
-        });
-        if (del.ok) {
-          hideQueued();
-          // The "withdrawn" SSE frame prints the note exactly once.
-        }
-      });
-      queuedNote.appendChild(withdraw);
-      queuedNote.hidden = false;
-      scrollTranscriptToBottom();
-    };
-    const hideQueued = () => {
-      if (queuedNote) queuedNote.hidden = true;
-    };
     const evRes = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(jobId) + "/events", {
       credentials: "same-origin",
       signal: ac.signal,
@@ -2761,23 +2797,26 @@ async function consumeEvents(localState, jobId, agentId, message) {
       return;
     }
     await readEvents(evRes.body, (ev) => {
-      // Anything but a waiting notice means the turn has begun, so the
-      // Queued state clears even against a wackypub with no signal.
-      if (ev.type !== "waiting") hideQueued();
       switch (ev.type) {
+        case "waiting":
+          setWaitingJob(jobId, { ahead: ev.ahead || 0 });
+          break;
+        case "started":
+          moveToTranscript();
+          break;
         case "text":
-          localState.started = true;
+          moveToTranscript();
           localState.streamText += ev.text;
           if (!localState.superseded) {
             if (ev.text && !localStreamHasText) {
               localStreamHasText = true;
               updateTypingIndicator();
             }
-            renderProse(modelTurn.prose, localState.streamText);
+            renderProse(localState.prose, localState.streamText);
           }
           break;
         case "tool_call":
-          localState.started = true;
+          moveToTranscript();
           localState.liveTools.push({
             id: ev.callId || "",
             name: ev.tool || "tool",
@@ -2789,7 +2828,7 @@ async function consumeEvents(localState, jobId, agentId, message) {
           if (!localState.superseded) rerenderLiveTools();
           break;
         case "tool_update": {
-          localState.started = true;
+          moveToTranscript();
           const target = ev.callId
             ? localState.liveTools.find((t) => t.id === ev.callId)
             : localState.liveTools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
@@ -2801,7 +2840,7 @@ async function consumeEvents(localState, jobId, agentId, message) {
             localState.liveTools.push({
               id: ev.callId || "",
               name: ev.tool || "tool",
-              args: ev.summary || "",
+              args: "",
               result: ev.summary || "",
               status: ev.status || "completed",
               hasResult: true,
@@ -2810,22 +2849,24 @@ async function consumeEvents(localState, jobId, agentId, message) {
           if (!localState.superseded) rerenderLiveTools();
           break;
         }
-        case "waiting":
-          showQueued(ev.ahead || 0);
-          break;
-        case "started":
-          localState.started = true;
-          hideQueued();
-          break;
         case "warning":
           appendNote("warning: " + ev.text, true);
           break;
-        case "cancelled":
+        case "cancelled": {
           sawTerminal = true;
-          appendNote("Turn cancelled.");
+          const note = document.createElement("li");
+          note.className = "turn-note";
+          note.textContent = "Turn cancelled.";
+          if (localState.li && localState.li.parentNode === $("#transcript")) {
+            localState.li.insertAdjacentElement("afterend", note);
+          } else {
+            $("#transcript").appendChild(note);
+          }
           break;
+        }
         case "withdrawn":
           sawTerminal = true;
+          dropWaitingJob(jobId);
           appendNote("Queued message withdrawn.");
           break;
         case "done":
@@ -2855,6 +2896,8 @@ async function consumeEvents(localState, jobId, agentId, message) {
     }
   } finally {
     localTurns.delete(jobId);
+    dropWaitingJob(jobId);
+    startedOrder = startedOrder.filter((id) => id !== jobId);
     if (streamAbort === ac) {
       streamAbort = null;
       localStreamAgent = null;

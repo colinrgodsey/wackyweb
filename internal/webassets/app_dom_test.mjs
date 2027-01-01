@@ -518,7 +518,7 @@ function createEnv() {
       return jsonResponse([{ id: "demo", sessionTurns: stored.turns.length, runtimeValid: true, skills: [] }]);
     }
     if (url === "/api/links") return jsonResponse([]);
-    if (url === "/api/agents/busy") return jsonResponse({ busy: {} });
+    if (url === "/api/agents/busy") return jsonResponse({ busy: envState.busy || {} });
     if (url === "/api/push/config") return jsonResponse({ enabled: false, vapidPublicKey: "" });
     if (url === "/api/agents/demo/history" || url.startsWith("/api/agents/demo/history?")) {
       const q = url.includes("after_seq=") ? Number(url.split("after_seq=")[1]) : 0;
@@ -1298,7 +1298,7 @@ test("reload while waiting restores the queued message with a withdraw button", 
   await ctx.loadAgents();
   await ctx.openAgent("demo");
   await settle();
-  const text = doc.querySelector("#transcript").textContent;
+  const text = doc.querySelector("#waiting-block").textContent;
   assert.equal(text.includes("still waiting"), true);
   assert.equal(text.includes("Queued — 1 ahead"), true);
   const btn = doc.querySelector(".withdraw-button");
@@ -1426,7 +1426,7 @@ test("reload with two waiting restores both bubbles and notes", async () => {
   await ctx.loadAgents();
   await ctx.openAgent("demo");
   await settle();
-  const text = doc.querySelector("#transcript").textContent;
+  const text = doc.querySelector("#waiting-block").textContent;
   assert.equal(text.includes("first waiting"), true);
   assert.equal(text.includes("second waiting"), true);
   assert.equal(text.includes("Queued — agent busy"), true);
@@ -1449,4 +1449,81 @@ test("phone-size state: Send, Stop and the text box are all usable while busy", 
   assert.equal(doc.querySelector("#send-button").disabled, false, "Send enabled while busy");
   assert.equal(doc.querySelector("#cancel-button").hidden, false, "Stop visible next to Send");
   assert.equal(doc.querySelector("#cancel-button").disabled, false, "Stop enabled");
+});
+
+// Colin's case: three sent, then the watch event for "one", then its
+// answer, then "two" - all three bubbles must stay, each with the
+// right note.
+test("stored turns arriving while messages wait keep all three bubbles", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, turns, jobChannels, record } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  await sendFromComposer(doc, "one");
+  await sendFromComposer(doc, "two");
+  await sendFromComposer(doc, "three");
+  jobChannels.get("job-1").pushEvent({ type: "started" });
+  jobChannels.get("job-2").pushEvent({ type: "waiting", ahead: 1 });
+  jobChannels.get("job-3").pushEvent({ type: "waiting", ahead: 2 });
+  await settle();
+  // "one" is stored by the watch stream; its answer follows.
+  record(turn(12, "user", [textPart("one")]));
+  watch.pushEvent({ type: "turn", seq: 12, turn: turn(12, "user", [textPart("one")]) });
+  await settle();
+  record(turn(13, "model", [textPart("answer one")]));
+  watch.pushEvent({ type: "turn", seq: 13, turn: turn(13, "model", [textPart("answer one")]) });
+  await settle();
+  record(turn(14, "user", [textPart("two")]));
+  watch.pushEvent({ type: "turn", seq: 14, turn: turn(14, "user", [textPart("two")]) });
+  await settle();
+  const transcriptText = doc.querySelector("#transcript").textContent;
+  const waitingText = doc.querySelector("#waiting-block").textContent;
+  assert.equal(transcriptText.includes("one"), true, "one stays in transcript");
+  assert.equal(transcriptText.includes("answer one"), true, "one's answer stays");
+  assert.equal(transcriptText.includes("two"), true, "two stays in transcript");
+  assert.equal(waitingText.includes("three"), true, "three still waits");
+  assert.equal(waitingText.includes("Queued — 2 ahead"), true, "three keeps its note");
+  const transcriptUsers = [...doc.querySelectorAll("#transcript .turn-user")].map((e) => e.textContent.trim());
+  assert.equal(transcriptUsers.filter((t) => t === "one" || t === "two").length, 2, "one and two each appear once in the transcript");
+  assert.equal([...doc.querySelectorAll("#waiting-block .turn-user")].length, 1, "one waiting bubble");
+});
+
+test("Stop is hidden after the last turn finishes", async () => {
+  const env = createEnv();
+  const { ctx, doc, jobChannels, envState } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  await sendFromComposer(doc, "only one");
+  jobChannels.get("job-1").pushEvent({ type: "started" });
+  jobChannels.get("job-1").pushEvent({ type: "text", text: "done" });
+  jobChannels.get("job-1").pushEvent({ type: "done" });
+  jobChannels.get("job-1").close();
+  await settle();
+  assert.equal(doc.querySelector("#cancel-button").hidden, true, "Stop hides when no turn runs");
+  assert.equal(doc.querySelector("#message").disabled, false, "box stays usable");
+});
+
+test("Stop shows during a foreign turn started elsewhere", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, envState } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  assert.equal(doc.querySelector("#cancel-button").hidden, true, "Stop hidden while idle");
+  // A turn started elsewhere (CLI/Discord): the watch stream reports
+  // the stored user turn and the busy poll marks the agent busy.
+  envState.busy = { demo: { since: "2026-12-31T00:00:00Z" } };
+  watch.pushEvent({ type: "turn", seq: 20, turn: turn(20, "user", [textPart("from the CLI")]) });
+  await ctx.pollBusy();
+  await settle();
+  assert.equal(doc.querySelector("#transcript").textContent.includes("from the CLI"), true);
+  assert.equal(doc.querySelector("#cancel-button").hidden, false, "Stop shows during a foreign turn");
+  assert.equal(doc.querySelector("#message").disabled, false, "box stays usable during a foreign turn");
+  // When the foreign turn ends, the next poll hides Stop again.
+  envState.busy = {};
+  await ctx.pollBusy();
+  await settle();
+  assert.equal(doc.querySelector("#cancel-button").hidden, true, "Stop hides after the foreign turn ends");
 });

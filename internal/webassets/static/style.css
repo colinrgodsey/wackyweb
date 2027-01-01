@@ -1835,3 +1835,16 @@ button {
   background: var(--bg-elevated);
   color: var(--text);
 }
+
+/* Waiting messages live in their own block below the transcript, drawn
+   only from live jobs, so a stored turn can never remove one. */
+.waiting-block {
+  list-style: none;
+  margin: 0;
+  padding: 0.5rem 0.75rem 0.25rem;
+  border-top: 1px solid var(--border);
+}
+
+.waiting-block .turn-user {
+  opacity: 0.85;
+}
