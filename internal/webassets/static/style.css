@@ -1835,3 +1835,30 @@ button {
   background: var(--bg-elevated);
   color: var(--text);
 }
+
+/* Waiting messages live in their own block below the transcript, drawn
+   only from live jobs, so a stored turn can never remove one. */
+.waiting-block {
+  list-style: none;
+  margin: 0;
+  padding: 0.5rem 0.75rem 0.25rem;
+  border-top: 1px solid var(--border);
+  /* Keep the composer on screen on short phones: the block scrolls
+     on its own instead of pushing the composer down. */
+  max-height: 33vh;
+  overflow-y: auto;
+}
+
+.waiting-block .user-bubble {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  /* Padding is inside the clipped box, so bottom padding would
+     peek out below the third line. */
+  padding-bottom: 0;
+}
+
+.waiting-block .turn-user {
+  opacity: 0.85;
+}

@@ -455,3 +455,23 @@ func srvJobs(t *testing.T, srv *httptest.Server, client *http.Client, jobID stri
 	defer resp.Body.Close()
 	return resp.StatusCode == http.StatusOK, true
 }
+
+// Sequential enqueues from one client run in sent order: each job
+// opens its stream immediately, but the session.lock ticket line
+// decides who goes next, and the first job has entered the line
+// before the next POST is made.
+func TestTurnQueue_SequentialEnqueuesRunInOrder(t *testing.T) {
+	release := make(chan struct{})
+	fake, seen := queueFake(t, release)
+	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
+	defer srv.Close()
+	client := newTestClient(t, srv, "test-secret")
+	for _, msg := range []string{"one", "two", "three"} {
+		_ = enqueueRaw(t, client, srv, "alpha", msg)
+	}
+	waitForCondition(t, "all three streams at the fake", func() bool { return len(seen()) == 3 })
+	close(release)
+	if fmt.Sprint(seen()) != "[one two three]" {
+		t.Fatalf("delivery order = %v, want [one two three]", seen())
+	}
+}
