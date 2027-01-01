@@ -18,8 +18,6 @@ let busyPollTimer = null;
 let busyPollInFlight = false;
 let isLoggedIn = false;
 let localStreamAgent = null;
-let localTurns = new Map(); // job_id -> per-job local state
-let sendChain = Promise.resolve(); // serializes POSTs so quick sends stay in order
 let localStreamHasText = false;
 let localStreamSince = "";
 let pinnedAgents = loadPinnedAgents();
@@ -1005,11 +1003,6 @@ async function dismissLost(id, jobId) {
 
 async function openAgent(id) {
   if (streamAbort) streamAbort.abort();
-  // End this page's streams for the previous agent's jobs; the jobs
-  // themselves keep running server-side and restoreWaitingJobs
-  // re-subscribes when the agent is opened again.
-  for (const st of localTurns.values()) st.ac.abort();
-  localTurns.clear();
   for (const c of restoreAbortControllers) c.abort();
   restoreAbortControllers = [];
   stopSessionWatch();
@@ -1040,7 +1033,7 @@ async function openAgent(id) {
   $("#chat-area").hidden = false;
   $("#transcript").replaceChildren();
   $("#send-error").hidden = true;
-  updateComposer();
+  setSending(false);
   updateBusyUI();
   resizeComposer();
 
@@ -1839,10 +1832,9 @@ function appendUserBubble(text, optimistic) {
   li.appendChild(bubble);
   $("#transcript").appendChild(li);
   scrollTranscriptToBottom();
-  return li;
 }
 
-function appendStreamingModelTurn(anchor) {
+function appendStreamingModelTurn() {
   const li = document.createElement("li");
   li.className = "turn-model";
   li.dataset.optimistic = "1";
@@ -1852,11 +1844,7 @@ function appendStreamingModelTurn(anchor) {
   prose.className = "prose";
   li.appendChild(activity);
   li.appendChild(prose);
-  if (anchor && anchor.parentNode === $("#transcript")) {
-    anchor.insertAdjacentElement("afterend", li);
-  } else {
-    $("#transcript").appendChild(li);
-  }
+  $("#transcript").appendChild(li);
   scrollTranscriptToBottom();
   return { li, activity, prose };
 }
@@ -2586,16 +2574,13 @@ function resizeComposer() {
   ta.style.height = Math.min(ta.scrollHeight, 180) + "px";
 }
 
-// The composer is always usable: sending while a turn runs enqueues
-// the message in the server's line. Stop stays reachable beside Send
-// and stops only the running turn.
-function updateComposer() {
-  $("#send-button").hidden = false;
-  $("#send-button").disabled = false;
-  $("#message").disabled = false;
-  const anyLocal = [...localTurns.values()].some((st) => st.agentId === currentAgent);
-  $("#cancel-button").hidden = !anyLocal && !isAgentBusy(currentAgent);
+function setSending(sending) {
+  $("#send-button").hidden = sending;
+  $("#send-button").disabled = sending;
+  $("#attach-button").disabled = sending;
+  $("#cancel-button").hidden = !sending;
   $("#cancel-button").disabled = false;
+  $("#message").disabled = sending;
 }
 
 $("#message").addEventListener("input", resizeComposer);
@@ -2612,7 +2597,7 @@ $("#message").addEventListener("keydown", (e) => {
   }
 });
 
-$("#send-form").addEventListener("submit", (e) => {
+$("#send-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const message = $("#message").value.trim();
   const agentId = currentAgent;
@@ -2620,46 +2605,35 @@ $("#send-form").addEventListener("submit", (e) => {
   $("#message").value = "";
   resizeComposer();
   $("#send-error").hidden = true;
-  // POSTs go out one at a time, in click order, so quick successive
-  // sends enter the server's line in the order they were sent.
-  sendChain = sendChain.then(() => doSend(message, agentId));
-  sendChain.catch(() => {});
-});
-
-async function doSend(message, agentId) {
-  const userLi = appendUserBubble(message, true);
-  const modelTurn = appendStreamingModelTurn(userLi);
+  appendUserBubble(message, true);
+  const modelTurn = appendStreamingModelTurn();
+  const liveTools = [];
   const localState = {
-    agentId,
     li: modelTurn.li,
-    userLi,
     activity: modelTurn.activity,
     prose: modelTurn.prose,
-    liveTools: [],
+    liveTools,
     streamText: "",
     superseded: false,
-    started: false,
-    ac: new AbortController(),
   };
   activeLocalTurn = localState;
   localStreamAgent = agentId;
   localStreamHasText = false;
   localStreamSince = new Date().toISOString();
-  updateComposer();
+  setSending(true);
   updateBusyUI();
 
   const rerenderLiveTools = () => {
     modelTurn.activity.replaceChildren();
-    if (localState.liveTools.length > 0) {
-      modelTurn.activity.appendChild(makeToolRunElement(localState.liveTools));
+    if (liveTools.length > 0) {
+      modelTurn.activity.appendChild(makeToolRunElement(liveTools));
     }
   };
 
-  const ac = localState.ac;
+  const ac = new AbortController();
   streamAbort = ac;
   let sawTerminal = false;
   let sawDone = false;
-  let jobId = null;
   try {
     const turnReq = { message };
     if (activePushEndpoint) {
@@ -2687,44 +2661,12 @@ async function doSend(message, agentId) {
       sawTerminal = true;
       return;
     }
-    jobId = ack.job_id;
-    localTurns.set(jobId, localState);
-    consumeEvents(localState, ack.job_id, agentId, message);
-    return;
-  } catch (err) {
-    if (err.name === "AbortError") {
-      if (currentAgent === agentId) appendNote("Cancelled.");
-    } else {
-      $("#send-error").textContent = "Request failed: " + err.message;
-      $("#send-error").hidden = false;
-    }
-    if (jobId) localTurns.delete(jobId);
-    updateComposer();
-    updateBusyUI();
-  }
-}
-
-// consumeEvents follows one job's event stream until it ends, then
-// refreshes history. It runs independently of other jobs.
-async function consumeEvents(localState, jobId, agentId, message) {
-  const modelTurn = { li: localState.li, activity: localState.activity, prose: localState.prose };
-  const ac = localState.ac;
-  let sawTerminal = false;
-  let sawDone = false;
-  let queuedNote = null;
-  const userLi = localState.userLi;
-  const rerenderLiveTools = () => {
-    modelTurn.activity.replaceChildren();
-    if (localState.liveTools.length > 0) {
-      modelTurn.activity.appendChild(makeToolRunElement(localState.liveTools));
-    }
-  };
-  try {
+    let queuedNote = null;
     const showQueued = (ahead) => {
       if (!queuedNote) {
         queuedNote = document.createElement("li");
         queuedNote.className = "turn-note queued-note";
-        userLi.insertAdjacentElement("afterend", queuedNote);
+        $("#transcript").appendChild(queuedNote);
       }
       queuedNote.replaceChildren();
       const label = document.createElement("span");
@@ -2735,7 +2677,7 @@ async function consumeEvents(localState, jobId, agentId, message) {
       withdraw.className = "withdraw-button";
       withdraw.textContent = "Withdraw";
       withdraw.addEventListener("click", async () => {
-        const del = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(jobId), {
+        const del = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(ack.job_id), {
           method: "DELETE",
           credentials: "same-origin",
         });
@@ -2749,9 +2691,14 @@ async function consumeEvents(localState, jobId, agentId, message) {
       scrollTranscriptToBottom();
     };
     const hideQueued = () => {
-      if (queuedNote) queuedNote.hidden = true;
+      if (queuedNote) {
+        queuedNote.hidden = true;
+      }
     };
-    const evRes = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(jobId) + "/events", {
+    if (ack.queued) {
+      showQueued(ack.ahead || 0);
+    }
+    const evRes = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(ack.job_id) + "/events", {
       credentials: "same-origin",
       signal: ac.signal,
     });
@@ -2766,7 +2713,6 @@ async function consumeEvents(localState, jobId, agentId, message) {
       if (ev.type !== "waiting") hideQueued();
       switch (ev.type) {
         case "text":
-          localState.started = true;
           localState.streamText += ev.text;
           if (!localState.superseded) {
             if (ev.text && !localStreamHasText) {
@@ -2777,8 +2723,7 @@ async function consumeEvents(localState, jobId, agentId, message) {
           }
           break;
         case "tool_call":
-          localState.started = true;
-          localState.liveTools.push({
+          liveTools.push({
             id: ev.callId || "",
             name: ev.tool || "tool",
             args: ev.summary || "",
@@ -2786,35 +2731,37 @@ async function consumeEvents(localState, jobId, agentId, message) {
             status: "running",
             hasResult: false,
           });
-          if (!localState.superseded) rerenderLiveTools();
+          if (!localState.superseded) {
+            rerenderLiveTools();
+          }
           break;
         case "tool_update": {
-          localState.started = true;
           const target = ev.callId
-            ? localState.liveTools.find((t) => t.id === ev.callId)
-            : localState.liveTools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
+            ? liveTools.find((t) => t.id === ev.callId)
+            : liveTools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);
           if (target) {
             target.status = ev.status || "completed";
             target.result = ev.summary || "";
             target.hasResult = true;
           } else {
-            localState.liveTools.push({
+            liveTools.push({
               id: ev.callId || "",
               name: ev.tool || "tool",
-              args: ev.summary || "",
+              args: "",
               result: ev.summary || "",
               status: ev.status || "completed",
               hasResult: true,
             });
           }
-          if (!localState.superseded) rerenderLiveTools();
+          if (!localState.superseded) {
+            rerenderLiveTools();
+          }
           break;
         }
         case "waiting":
           showQueued(ev.ahead || 0);
           break;
         case "started":
-          localState.started = true;
           hideQueued();
           break;
         case "warning":
@@ -2854,7 +2801,6 @@ async function consumeEvents(localState, jobId, agentId, message) {
       $("#send-error").hidden = false;
     }
   } finally {
-    localTurns.delete(jobId);
     if (streamAbort === ac) {
       streamAbort = null;
       localStreamAgent = null;
@@ -2865,34 +2811,38 @@ async function consumeEvents(localState, jobId, agentId, message) {
         watchTurnActive = false;
         clearLiveWatchTurn();
       }
+      setSending(false);
+      updateBusyUI();
     }
-    updateComposer();
-    updateBusyUI();
     if (sawDone && currentAgent === agentId) {
       await syncHistory(agentId, true);
     }
     pollBusy();
   }
-}
+});
 
 $("#cancel-button").addEventListener("click", async () => {
   const agentId = currentAgent;
+  const ac = streamAbort;
   if (!agentId) return;
   $("#cancel-button").disabled = true;
-  // Stop only the running turn: CancelTurn is agent-keyed and waiting
-  // jobs stay in the line. Fall back to ending only the started job's
-  // own stream if the server call fails.
-  const running = [...localTurns.values()].find((st) => st.agentId === agentId && st.started);
+  let fallback = null;
+  if (ac) {
+    fallback = setTimeout(() => {
+      if (streamAbort === ac) ac.abort();
+    }, 3000);
+    ac.signal.addEventListener("abort", () => clearTimeout(fallback), { once: true });
+  }
   try {
     const res = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/cancel", {
       method: "POST",
       credentials: "same-origin",
     });
-    if (!res.ok && running) running.ac.abort();
+    if (!res.ok && ac && streamAbort === ac) {
+      ac.abort();
+    }
   } catch {
-    if (running) running.ac.abort();
-  } finally {
-    updateComposer();
+    if (ac && streamAbort === ac) ac.abort();
   }
 });
 

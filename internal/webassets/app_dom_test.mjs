@@ -151,17 +151,6 @@ class El {
   append(...nodes) {
     for (const n of nodes) this.appendChild(typeof n === "string" ? new TextNode(n) : n);
   }
-  insertAdjacentElement(position, node) {
-    if (position === "afterend") {
-      const idx = this.parentNode.children.indexOf(this);
-      if (idx < 0) return;
-      this.parentNode.insertBefore(node, this.parentNode.children[idx + 1] || null);
-    } else if (position === "beforeend") {
-      this.appendChild(node);
-    } else if (position === "afterbegin") {
-      this.insertBefore(node, this.children[0] || null);
-    }
-  }
   insertBefore(node, ref) {
     if (!ref) return this.appendChild(node);
     const i = this.children.indexOf(ref);
@@ -508,7 +497,6 @@ function createEnv() {
   };
   const watch = new Channel();
   const turns = new Channel();
-  const jobChannels = new Map(); // job_id -> Channel for that job's events
   const envState = { waitingJobs: [], lostJobs: [], deleted: [], posts: [] };
   const stored = { turns: PRIOR_TURNS.slice() };
 
@@ -527,26 +515,16 @@ function createEnv() {
     if (url.startsWith("/api/agents/demo/watch")) return { ok: true, status: 200, body: watch.body() };
     if (url === "/api/agents/demo/turns" && method === "POST") {
       envState.posts.push(opts.body);
-      const jobId = "job-" + (envState.jobSeq = (envState.jobSeq || 0) + 1);
-      if (!jobChannels.has(jobId)) jobChannels.set(jobId, jobId === "job-1" ? turns : new Channel());
-      envState.lastJobId = jobId;
-      return { ok: true, status: 202, json: async () => ({ job_id: jobId }) };
+      return { ok: true, status: 202, json: async () => ({ job_id: "job-1" }) };
     }
-    const evMatch = url.match(/^\/api\/agents\/demo\/turns\/([^/]+)\/events$/);
-    if (evMatch) {
-      const ch = jobChannels.get(evMatch[1]);
-      if (!ch) return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
-      return { ok: true, status: 200, body: ch.body() };
+    if (url === "/api/agents/demo/turns/job-1/events") {
+      return { ok: true, status: 200, body: turns.body() };
     }
     if (url === "/api/agents/demo/turns/waiting") {
       return jsonResponse({ jobs: envState.waitingJobs || [], signalSupported: envState.signalSupported !== false });
     }
     if (url === "/api/agents/demo/turns/lost") {
       return jsonResponse({ lost: envState.lostJobs || [] });
-    }
-    if (url === "/api/agents/demo/cancel" && method === "POST") {
-      envState.cancelCalls = (envState.cancelCalls || 0) + 1;
-      return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
     }
     if (url.startsWith("/api/agents/demo/turns/")) {
       if (method === "DELETE" && url.endsWith("/events")) return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
@@ -598,7 +576,7 @@ function createEnv() {
   const record = (t) => {
     stored.turns.push(t);
   };
-  return { ctx, doc, watch, turns, stored, record, envState, jobChannels };
+  return { ctx, doc, watch, turns, stored, record, envState };
 }
 
 const tick = () => new Promise((res) => setTimeout(res, 0));
@@ -1339,114 +1317,4 @@ test("opening the agent while a job runs gives exactly one bubble", async () => 
   assert.equal(countBubbles(), 1, "running job must not duplicate its history bubble");
   await settle();
   assert.equal(countBubbles(), 1, "still exactly one bubble after it ends");
-});
-
-async function sendFromComposer(doc, text) {
-  doc.querySelector("#message").value = text;
-  doc.querySelector("#send-form").fire("submit", { preventDefault() {} });
-  await settle();
-}
-
-test("three messages in a row while busy each show Queued with Withdraw", async () => {
-  const env = createEnv();
-  const { ctx, doc, jobChannels } = env;
-  await ctx.loadAgents();
-  await ctx.openAgent("demo");
-  await settle();
-  await sendFromComposer(doc, "one");
-  await sendFromComposer(doc, "two");
-  await sendFromComposer(doc, "three");
-  jobChannels.get("job-1").pushEvent({ type: "started" });
-  jobChannels.get("job-2").pushEvent({ type: "waiting", ahead: 1 });
-  jobChannels.get("job-3").pushEvent({ type: "waiting", ahead: 2 });
-  await settle();
-  const notes = [...doc.querySelectorAll(".queued-note")].filter((n) => !n.hidden);
-  assert.equal(notes.length, 2, "two waiting messages show Queued notes");
-  assert.equal(notes[0].textContent.includes("Queued — 1 ahead"), true);
-  assert.equal(notes[1].textContent.includes("Queued — 2 ahead"), true);
-  // The text box stays usable while the agent is busy.
-  assert.equal(doc.querySelector("#message").disabled, false);
-  assert.equal(doc.querySelector("#send-button").hidden, false);
-  assert.equal(doc.querySelector("#cancel-button").hidden, false);
-});
-
-test("withdrawing the middle message leaves the others in line", async () => {
-  const env = createEnv();
-  const { ctx, doc, jobChannels, envState } = env;
-  await ctx.loadAgents();
-  await ctx.openAgent("demo");
-  await settle();
-  await sendFromComposer(doc, "one");
-  await sendFromComposer(doc, "two");
-  await sendFromComposer(doc, "three");
-  jobChannels.get("job-1").pushEvent({ type: "started" });
-  jobChannels.get("job-2").pushEvent({ type: "waiting", ahead: 1 });
-  jobChannels.get("job-3").pushEvent({ type: "waiting", ahead: 2 });
-  await settle();
-  const buttons = [...doc.querySelectorAll(".queued-note .withdraw-button")];
-  assert.equal(buttons.length, 2);
-  buttons[0].fire("click"); // withdraw "two"
-  await settle();
-  assert.equal(envState.deleted.length, 1);
-  assert.equal(envState.deleted[0], "/api/agents/demo/turns/job-2");
-  jobChannels.get("job-2").pushEvent({ type: "withdrawn" });
-  await settle();
-  assert.equal(doc.querySelector("#transcript").textContent.includes("Queued message withdrawn."), true);
-  assert.equal([...doc.querySelectorAll(".queued-note")].filter((n) => !n.hidden).length, 1, "only three still queued");
-});
-
-test("Stop during the first turn leaves two waiting messages in line", async () => {
-  const env = createEnv();
-  const { ctx, doc, jobChannels, envState } = env;
-  await ctx.loadAgents();
-  await ctx.openAgent("demo");
-  await settle();
-  await sendFromComposer(doc, "one");
-  await sendFromComposer(doc, "two");
-  await sendFromComposer(doc, "three");
-  jobChannels.get("job-1").pushEvent({ type: "started" });
-  jobChannels.get("job-2").pushEvent({ type: "waiting", ahead: 1 });
-  jobChannels.get("job-3").pushEvent({ type: "waiting", ahead: 2 });
-  await settle();
-  doc.querySelector("#cancel-button").fire("click");
-  await settle();
-  assert.equal(envState.cancelCalls, 1, "Stop calls CancelTurn once");
-  jobChannels.get("job-1").pushEvent({ type: "cancelled" });
-  await settle();
-  assert.equal([...doc.querySelectorAll(".queued-note")].filter((n) => !n.hidden).length, 2, "waiting messages stay queued after Stop");
-});
-
-test("reload with two waiting restores both bubbles and notes", async () => {
-  const env = createEnv();
-  const { ctx, doc, envState } = env;
-  envState.waitingJobs = [
-    { job_id: "job-a", message: "first waiting", state: "waiting", ahead: 0, enqueued_at: "2026-12-31T00:00:00Z" },
-    { job_id: "job-b", message: "second waiting", state: "waiting", ahead: 1, enqueued_at: "2026-12-31T00:00:01Z" },
-  ];
-  await ctx.loadAgents();
-  await ctx.openAgent("demo");
-  await settle();
-  const text = doc.querySelector("#transcript").textContent;
-  assert.equal(text.includes("first waiting"), true);
-  assert.equal(text.includes("second waiting"), true);
-  assert.equal(text.includes("Queued — agent busy"), true);
-  assert.equal(text.includes("Queued — 1 ahead"), true);
-});
-
-test("phone-size state: Send, Stop and the text box are all usable while busy", async () => {
-  const env = createEnv();
-  const { ctx, doc, jobChannels } = env;
-  await ctx.loadAgents();
-  await ctx.openAgent("demo");
-  await settle();
-  await sendFromComposer(doc, "busy one");
-  await sendFromComposer(doc, "waiting one");
-  jobChannels.get("job-1").pushEvent({ type: "started" });
-  jobChannels.get("job-2").pushEvent({ type: "waiting", ahead: 1 });
-  await settle();
-  assert.equal(doc.querySelector("#message").disabled, false, "text box enabled while busy");
-  assert.equal(doc.querySelector("#send-button").hidden, false, "Send visible while busy");
-  assert.equal(doc.querySelector("#send-button").disabled, false, "Send enabled while busy");
-  assert.equal(doc.querySelector("#cancel-button").hidden, false, "Stop visible next to Send");
-  assert.equal(doc.querySelector("#cancel-button").disabled, false, "Stop enabled");
 });
