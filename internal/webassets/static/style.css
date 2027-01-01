@@ -1815,4 +1815,23 @@ button {
   display: none;
 }
 
-.queued-note .withdraw-button { margin-left: 0.5em; }
+.queued-note .withdraw-button,
+.lost-note .withdraw-button {
+  min-height: 40px;
+  padding: 0 0.75rem;
+  margin-left: 0.6rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 0.85rem;
+  font-style: normal;
+  display: inline-flex;
+  align-items: center;
+}
+
+.queued-note .withdraw-button:hover,
+.lost-note .withdraw-button:hover {
+  background: var(--bg-elevated);
+  color: var(--text);
+}

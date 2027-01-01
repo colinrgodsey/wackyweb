@@ -892,6 +892,9 @@ async function restoreWaitingJobs(id, gen, signal) {
     const body = await res.json();
     if (currentAgent !== id || historyGen !== gen) return;
     for (const job of body.jobs || []) {
+      // A running job's message is already in session history; only
+      // waiting jobs get a bubble here.
+      if (job.state !== "waiting") continue;
       appendUserBubble(job.message, true);
       const note = document.createElement("li");
       note.className = "turn-note queued-note";
@@ -901,7 +904,7 @@ async function restoreWaitingJobs(id, gen, signal) {
       const setLabel = (ahead, state) => {
         label.textContent = state === "running" || ahead < 0
           ? "Running"
-          : ahead > 0 ? "Queued - " + ahead + " ahead" : "Queued";
+          : ahead > 0 ? "Queued — " + ahead + " ahead" : "Queued — agent busy";
         if (withdrawBtn && state === "running") withdrawBtn.hidden = true;
       };
       setLabel(job.ahead ?? -1, job.state);

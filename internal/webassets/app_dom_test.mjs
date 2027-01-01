@@ -1278,7 +1278,7 @@ test("reload while waiting restores the queued message with a withdraw button", 
   await settle();
   const text = doc.querySelector("#transcript").textContent;
   assert.equal(text.includes("still waiting"), true);
-  assert.equal(text.includes("Queued - 1 ahead"), true);
+  assert.equal(text.includes("Queued — 1 ahead"), true);
   const btn = doc.querySelector(".withdraw-button");
   assert.ok(btn, "withdraw button present for a waiting restored job");
   btn.fire("click");
@@ -1302,4 +1302,19 @@ test("lost message dismisses and resend posts then dismisses", async () => {
   assert.equal(envState.posts.length, 1);
   assert.equal(JSON.parse(envState.posts[0]).message, "was waiting");
   assert.equal(envState.deleted.includes("/api/agents/demo/turns/lost/lost-1"), true);
+});
+
+test("opening the agent while a job runs gives exactly one bubble", async () => {
+  const env = createEnv();
+  const { ctx, doc, envState, stored } = env;
+  // The running job's message is already in session history.
+  stored.turns.push({ seq: 19, role: "user", text: "already running", parts: [{ type: "text", text: "already running" }] });
+  envState.waitingJobs = [{ job_id: "job-run", message: "already running", state: "running", ahead: 0, enqueued_at: "2026-12-31T00:00:00Z" }];
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  const countBubbles = () => [...doc.querySelectorAll("#transcript li")].filter((el) => el.textContent.includes("already running")).length;
+  assert.equal(countBubbles(), 1, "running job must not duplicate its history bubble");
+  await settle();
+  assert.equal(countBubbles(), 1, "still exactly one bubble after it ends");
 });
