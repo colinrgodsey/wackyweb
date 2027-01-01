@@ -53,7 +53,7 @@ type Server struct {
 	sessions       *auth.Sessions
 	limiter        *auth.LoginLimiter
 	busy           busyCache
-	turnQueues     *turnQueues
+	jobs           *jobStore
 	journal        *turnJournal
 	watches        watchTracker
 	spTextCache    scratchpadTextCache
@@ -109,7 +109,7 @@ func NewWithOptions(agents wackyclient.AgentClient, wsDir string, opts Options) 
 	}
 	s.mux = http.NewServeMux()
 	s.routes()
-	s.turnQueues = newTurnQueues()
+	s.jobs = newJobStore()
 	s.journal = newTurnJournal(opts.QueueJournalPath)
 	return s
 }
@@ -149,9 +149,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/agents/{id}/history", s.requireSession(s.handleHistory))
 	s.mux.HandleFunc("GET /api/agents/{id}/watch", s.requireSession(s.handleWatchSession))
 	s.mux.HandleFunc("POST /api/agents/{id}/turns", s.requireSession(s.handleEnqueueTurn))
+	s.mux.HandleFunc("GET /api/agents/{id}/turns/waiting", s.requireSession(s.handleWaitingList))
 	s.mux.HandleFunc("GET /api/agents/{id}/turns/{job}/events", s.requireSession(s.handleTurnEvents))
 	s.mux.HandleFunc("DELETE /api/agents/{id}/turns/{job}", s.requireSession(s.handleWithdrawTurn))
 	s.mux.HandleFunc("GET /api/agents/{id}/turns/lost", s.requireSession(s.handleLostTurns))
+	s.mux.HandleFunc("DELETE /api/agents/{id}/turns/lost/{job}", s.requireSession(s.handleDismissLost))
 	s.mux.HandleFunc("POST /api/agents/{id}/cancel", s.requireSession(s.handleCancelTurn))
 	s.mux.HandleFunc("GET /api/agents/{id}/scratchpads", s.requireSession(s.handleListScratchpads))
 	s.mux.HandleFunc("GET /api/agents/{id}/scratchpads/{entry}", s.requireSession(s.handleGetScratchpad))

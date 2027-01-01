@@ -881,6 +881,100 @@ function updateAgentTurnCount(agentId, count) {
   }
 }
 
+// restoreWaitingJobs re-renders messages that are waiting in wackypub's
+// line (or already running) for this agent, so a reload or a second
+// browser sees them with their text and state.
+async function restoreWaitingJobs(id, gen) {
+  try {
+    const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/waiting", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const body = await res.json();
+    if (currentAgent !== id || historyGen !== gen) return;
+    for (const job of body.jobs || []) {
+      appendUserBubble(job.message, true);
+      const note = document.createElement("li");
+      note.className = "turn-note queued-note";
+      const label = document.createElement("span");
+      label.textContent = job.state === "running" ? "Running" : "Queued";
+      note.appendChild(label);
+      if (body.signalSupported && job.state === "waiting") {
+        const withdraw = document.createElement("button");
+        withdraw.type = "button";
+        withdraw.className = "withdraw-button";
+        withdraw.textContent = "Withdraw";
+        withdraw.addEventListener("click", async () => {
+          const del = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id), {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+          if (del.ok) {
+            note.remove();
+            appendNote("Queued message withdrawn.");
+          }
+        });
+        note.appendChild(withdraw);
+      }
+      $("#transcript").appendChild(note);
+      scrollTranscriptToBottom();
+    }
+  } catch {
+    // Waiting list is best-effort: the live stream still shows progress.
+  }
+}
+
+// restoreLostJobs shows messages that were waiting when wackyweb last
+// stopped, once per page load, with a way to dismiss or resend them.
+async function restoreLostJobs(id, gen) {
+  try {
+    const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/lost", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const body = await res.json();
+    if (currentAgent !== id || historyGen !== gen) return;
+    for (const entry of body.lost || []) {
+      const note = document.createElement("li");
+      note.className = "turn-note lost-note";
+      const label = document.createElement("span");
+      label.textContent = "Lost in a restart: " + entry.message;
+      note.appendChild(label);
+      const resend = document.createElement("button");
+      resend.type = "button";
+      resend.className = "withdraw-button";
+      resend.textContent = "Resend";
+      resend.addEventListener("click", async () => {
+        $("#message").value = entry.message;
+        await $("#send-form").requestSubmit();
+        await dismissLost(id, entry.job_id);
+        note.remove();
+      });
+      note.appendChild(resend);
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "withdraw-button";
+      dismiss.textContent = "Dismiss";
+      dismiss.addEventListener("click", async () => {
+        if (await dismissLost(id, entry.job_id)) note.remove();
+      });
+      note.appendChild(dismiss);
+      $("#transcript").appendChild(note);
+      scrollTranscriptToBottom();
+    }
+  } catch {
+    // Lost list is best-effort.
+  }
+}
+
+async function dismissLost(id, jobId) {
+  try {
+    const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/lost/" + encodeURIComponent(jobId), {
+      method: "DELETE",
+      credentials: "same-origin",
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function openAgent(id) {
   if (streamAbort) streamAbort.abort();
   stopSessionWatch();
@@ -921,6 +1015,8 @@ async function openAgent(id) {
   await syncHistory(id, false);
   if (currentAgent !== id || historyGen !== gen) return;
   updateBusyUI();
+  await restoreWaitingJobs(id, gen);
+  await restoreLostJobs(id, gen);
   startSessionWatch(id);
 }
 
@@ -2551,12 +2647,14 @@ $("#send-form").addEventListener("submit", async (e) => {
       withdraw.className = "withdraw-button";
       withdraw.textContent = "Withdraw";
       withdraw.addEventListener("click", async () => {
-        await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(ack.job_id), {
+        const del = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(ack.job_id), {
           method: "DELETE",
           credentials: "same-origin",
         });
-        hideQueued();
-        appendNote("Queued message withdrawn.");
+        if (del.ok) {
+          hideQueued();
+          appendNote("Queued message withdrawn.");
+        }
       });
       queuedNote.appendChild(withdraw);
       queuedNote.hidden = false;

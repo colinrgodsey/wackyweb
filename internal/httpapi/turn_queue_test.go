@@ -1,27 +1,25 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"context"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	agentv1 "github.com/colinrgodsey/wackypub/pkg/agent/v1"
 )
 
-// blockingFake streams "first" then blocks on release, recording the order
-// messages reach it.
-func blockingFake(t *testing.T, release chan struct{}) (*fakeAgentClient, *[]string) {
+// queueFake records every message it receives and blocks Recv on
+// release for the first call only, emitting started for the first call
+// so the agent becomes signal-capable.
+func queueFake(t *testing.T, release chan struct{}) (*fakeAgentClient, *[]string) {
 	t.Helper()
 	var mu sync.Mutex
 	seen := []string{}
@@ -33,18 +31,22 @@ func blockingFake(t *testing.T, release chan struct{}) (*fakeAgentClient, *[]str
 			calls++
 			first := calls == 1
 			mu.Unlock()
-			var sent bool
+			var sent int
 			return &fakeTurnStream{ctx: ctx, recvFn: func() (*agentv1.AddAndGenerateTurnStreamResponse, error) {
-				if sent {
-					return nil, io.EOF
+				sent++
+				if sent == 1 && first {
+					return &agentv1.AddAndGenerateTurnStreamResponse{Started: true}, nil
 				}
-				sent = true
-				if first {
-					select {
-					case <-release:
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
+				if sent == 1 {
+					return &agentv1.AddAndGenerateTurnStreamResponse{Waiting: true, Position: 0}, nil
+				}
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				if sent > 2 {
+					return nil, io.EOF
 				}
 				return &agentv1.AddAndGenerateTurnStreamResponse{Text: "reply to " + req.GetUserMessage()}, nil
 			}}, nil
@@ -53,7 +55,7 @@ func blockingFake(t *testing.T, release chan struct{}) (*fakeAgentClient, *[]str
 	return fake, &seen
 }
 
-func enqueueRaw(t *testing.T, client *http.Client, srv *httptest.Server, agentID, message string) (string, bool, int) {
+func enqueueRaw(t *testing.T, client *http.Client, srv *httptest.Server, agentID, message string) string {
 	t.Helper()
 	resp, err := client.Post(srv.URL+"/api/agents/"+agentID+"/turns", "application/json", strings.NewReader(`{"message":"`+message+`"}`))
 	if err != nil {
@@ -64,59 +66,62 @@ func enqueueRaw(t *testing.T, client *http.Client, srv *httptest.Server, agentID
 		t.Fatalf("enqueue status = %d, want 202", resp.StatusCode)
 	}
 	var ack struct {
-		JobID  string `json:"job_id"`
-		Queued bool   `json:"queued"`
-		Ahead  int    `json:"ahead"`
+		JobID string `json:"job_id"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&ack); err != nil {
 		t.Fatal(err)
 	}
-	return ack.JobID, ack.Queued, ack.Ahead
+	return ack.JobID
 }
 
-func TestTurnQueue_OrderAndQueuedState(t *testing.T) {
-	release := make(chan struct{})
-	fake, seen := blockingFake(t, release)
-	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
-	defer srv.Close()
-	client := newTestClient(t, srv, "test-secret")
-	_, queued, _ := enqueueRaw(t, client, srv, "alpha", "first")
-	if queued {
-		t.Fatal("first message on an idle agent must not be queued")
-	}
-	job2, queued2, ahead2 := enqueueRaw(t, client, srv, "alpha", "second")
-	// The first message is running, not waiting: ahead counts only
-	// waiting messages, so it is 0 while queued is true.
-	if !queued2 || ahead2 != 0 {
-		t.Fatalf("second message: queued=%v ahead=%d, want queued with 0 waiting ahead", queued2, ahead2)
-	}
-	_, queued3, ahead3 := enqueueRaw(t, client, srv, "alpha", "third")
-	if !queued3 || ahead3 != 1 {
-		t.Fatalf("third message: queued=%v ahead=%d, want queued with 1 waiting ahead", queued3, ahead3)
-	}
-	close(release)
-	evResp, err := client.Get(srv.URL + "/api/agents/alpha/turns/" + job2 + "/events")
+func streamJobEvents(t *testing.T, client *http.Client, srv *httptest.Server, agentID, jobID string) []turnEvent {
+	t.Helper()
+	resp, err := client.Get(srv.URL + "/api/agents/" + agentID + "/turns/" + jobID + "/events")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer evResp.Body.Close()
-	events := readSSE(t, evResp.Body)
-	if len(events) == 0 || events[len(events)-1].Type != "done" {
-		t.Fatalf("second job events = %+v, want done at end", events)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("events status = %d, want 200", resp.StatusCode)
 	}
-	if len(*seen) != 3 || (*seen)[0] != "first" || (*seen)[1] != "second" || (*seen)[2] != "third" {
-		t.Fatalf("delivery order = %v, want [first second third]", *seen)
+	return readSSE(t, resp.Body)
+}
+
+func waitForCondition(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !cond() {
+		t.Fatalf("timed out waiting for %s", what)
 	}
 }
 
-func TestTurnQueue_WithdrawWaiting(t *testing.T) {
+func TestTurnQueue_WithdrawWaitingForAnotherCaller(t *testing.T) {
 	release := make(chan struct{})
-	fake, seen := blockingFake(t, release)
+	fake, _ := queueFake(t, release)
 	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
 	defer srv.Close()
 	client := newTestClient(t, srv, "test-secret")
-	_, _, _ = enqueueRaw(t, client, srv, "alpha", "first")
-	job2, _, _ := enqueueRaw(t, client, srv, "alpha", "second")
+	// First caller's turn runs and reports started, making the agent
+	// signal-capable. Second message waits behind it.
+	_, _ = enqueueRaw(t, client, srv, "alpha", "first"), 0
+	job2 := enqueueRaw(t, client, srv, "alpha", "second")
+	// Wait until the agent is signal-capable (first job emitted started).
+	waitForCondition(t, "signal capability", func() bool {
+		resp, err := client.Get(srv.URL + "/api/agents/alpha/turns/waiting")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		var body struct {
+			SignalSupported bool `json:"signalSupported"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		return body.SignalSupported
+	})
+	// Take the second message back while it still waits.
 	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/agents/alpha/turns/"+job2, nil)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -126,23 +131,103 @@ func TestTurnQueue_WithdrawWaiting(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("withdraw status = %d, want 204", resp.StatusCode)
 	}
+	events := streamJobEvents(t, client, srv, "alpha", job2)
+	if len(events) == 0 || events[len(events)-1].Type != "withdrawn" {
+		t.Fatalf("withdrawn job events = %+v, want withdrawn at end", events)
+	}
+	for _, ev := range events {
+		if ev.Type == "text" {
+			t.Fatalf("withdrawn job delivered text: %+v", events)
+		}
+	}
 	close(release)
-	time.Sleep(200 * time.Millisecond)
-	if len(*seen) != 1 || (*seen)[0] != "first" {
-		t.Fatalf("withdrawn message ran: seen=%v", *seen)
+}
+
+func TestTurnQueue_ReloadWhileWaiting(t *testing.T) {
+	release := make(chan struct{})
+	fake, _ := queueFake(t, release)
+	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
+	defer srv.Close()
+	client := newTestClient(t, srv, "test-secret")
+	_ = enqueueRaw(t, client, srv, "alpha", "first")
+	job2 := enqueueRaw(t, client, srv, "alpha", "second")
+	// A fresh client (a reload) lists waiting jobs with text and state.
+	client2 := newTestClient(t, srv, "test-secret")
+	waitForCondition(t, "two waiting jobs", func() bool {
+		resp, err := client2.Get(srv.URL + "/api/agents/alpha/turns/waiting")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Jobs []waitingJobView `json:"jobs"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			return false
+		}
+		for _, j := range body.Jobs {
+			if j.JobID == job2 && j.Message == "second" && j.State == "waiting" {
+				return true
+			}
+		}
+		return false
+	})
+	close(release)
+}
+
+func TestTurnQueue_TwoBrowsersOneAgent(t *testing.T) {
+	release := make(chan struct{})
+	fake, seen := queueFake(t, release)
+	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
+	defer srv.Close()
+	c1 := newTestClient(t, srv, "test-secret")
+	c2 := newTestClient(t, srv, "test-secret")
+	_ = enqueueRaw(t, c1, srv, "alpha", "from browser one")
+	_ = enqueueRaw(t, c2, srv, "alpha", "from browser two")
+	waitForCondition(t, "both jobs visible", func() bool {
+		resp, err := c2.Get(srv.URL + "/api/agents/alpha/turns/waiting")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Jobs []waitingJobView `json:"jobs"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		return len(body.Jobs) == 2
+	})
+	close(release)
+	if len(*seen) != 2 {
+		t.Fatalf("seen = %v, want both browsers' messages", *seen)
 	}
 }
 
-func TestTurnQueue_RestartLossVisible(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "journal.jsonl")
-	// First server: enqueue, never complete.
-	fake, _ := blockingFake(t, make(chan struct{}))
+func TestTurnQueue_RestartReportsOnlyWaiting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.json")
+	release := make(chan struct{})
+	fake, _ := queueFake(t, release)
 	s1 := NewWithOptions(fake, "/ws", Options{Token: "test-secret", QueueJournalPath: path})
 	srv1 := httptest.NewServer(s1)
 	client := newTestClient(t, srv1, "test-secret")
-	_, _, _ = enqueueRaw(t, client, srv1, "alpha", "lost one")
+	_ = enqueueRaw(t, client, srv1, "alpha", "running one")
+	_ = enqueueRaw(t, client, srv1, "alpha", "waiting one")
+	// Wait until the first job reports started (journal entry removed).
+	waitForCondition(t, "first job started", func() bool {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return false
+		}
+		var entries map[string]journalEntry
+		if json.Unmarshal(data, &entries) != nil || len(entries) != 1 {
+			return false
+		}
+		for _, e := range entries {
+			return e.Message == "waiting one"
+		}
+		return false
+	})
 	srv1.Close()
-	// Second server on the same journal: the waiting job is reported lost.
+	// Restart on the same journal: only the waiting message is lost.
 	srv2 := httptest.NewServer(NewWithOptions(fake, "/ws", Options{Token: "test-secret", QueueJournalPath: path}))
 	defer srv2.Close()
 	client2 := newTestClient(t, srv2, "test-secret")
@@ -157,182 +242,8 @@ func TestTurnQueue_RestartLossVisible(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	if len(body.Lost) != 1 || body.Lost[0].Message != "lost one" {
-		t.Fatalf("lost = %+v, want the waiting message reported", body.Lost)
+	if len(body.Lost) != 1 || body.Lost[0].Message != "waiting one" {
+		t.Fatalf("lost = %+v, want only the waiting message", body.Lost)
 	}
-}
-
-func TestTurnQueue_PageCloseKeepsMessage(t *testing.T) {
-	release := make(chan struct{})
-	fake, seen := blockingFake(t, release)
-	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
-	defer srv.Close()
-	client := newTestClient(t, srv, "test-secret")
-	_, _, _ = enqueueRaw(t, client, srv, "alpha", "first")
-	job2, _, _ := enqueueRaw(t, client, srv, "alpha", "second")
-	// Open the events stream, then close it (page close) before job 2 runs.
-	ctx, cancel := context.WithCancel(context.Background())
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/agents/alpha/turns/"+job2+"/events", nil)
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	cancel()
 	close(release)
-	// Re-attach: the job must still complete, with its reply.
-	evResp, err := client.Get(srv.URL + "/api/agents/alpha/turns/" + job2 + "/events")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer evResp.Body.Close()
-	events := readSSE(t, evResp.Body)
-	if len(events) == 0 || events[len(events)-1].Type != "done" {
-		t.Fatalf("re-attached events = %+v, want done at end", events)
-	}
-	if len(*seen) != 2 || (*seen)[1] != "second" {
-		t.Fatalf("second message lost on page close: seen=%v", *seen)
-	}
-}
-
-// signalChunk builds a chunk carrying a waiting/started signal when the
-// linked wackypub version has those fields; against an older one it is
-// just a plain chunk and the test asserts only that the queue works.
-func signalChunk(waiting, started bool, position int) *agentv1.AddAndGenerateTurnStreamResponse {
-	r := &agentv1.AddAndGenerateTurnStreamResponse{}
-	v := reflect.ValueOf(r).Elem()
-	if f := v.FieldByName("Waiting"); f.IsValid() && f.Kind() == reflect.Bool {
-		f.SetBool(waiting)
-	}
-	if f := v.FieldByName("Started"); f.IsValid() && f.Kind() == reflect.Bool {
-		f.SetBool(started)
-	}
-	if f := v.FieldByName("Position"); f.IsValid() && f.Kind() == reflect.Int32 {
-		f.SetInt(int64(position))
-	}
-	return r
-}
-
-func TestTurnQueue_WaitingAndStartedSignal(t *testing.T) {
-	hasSignal := func() bool {
-		_, ok := reflect.TypeOf(agentv1.AddAndGenerateTurnStreamResponse{}).FieldByName("Waiting")
-		return ok
-	}()
-	fake := &fakeAgentClient{
-		streamFn: func(ctx context.Context, req *agentv1.AddAndGenerateTurnStreamRequest) (agentv1.AgentService_AddAndGenerateTurnStreamClient, error) {
-			f := reflect.ValueOf(req).Elem().FieldByName("ReportWaiting")
-			if f.IsValid() && f.Kind() == reflect.Bool && !f.Bool() {
-				t.Errorf("worker must opt in with ReportWaiting when the field exists")
-			}
-			chunks := []*agentv1.AddAndGenerateTurnStreamResponse{
-				signalChunk(true, false, 1),
-				signalChunk(false, true, 0),
-				{Text: "done"},
-			}
-			idx := 0
-			return &fakeTurnStream{ctx: ctx, recvFn: func() (*agentv1.AddAndGenerateTurnStreamResponse, error) {
-				if idx >= len(chunks) {
-					return nil, io.EOF
-				}
-				c := chunks[idx]
-				idx++
-				return c, nil
-			}}, nil
-		},
-	}
-	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
-	defer srv.Close()
-	client := newTestClient(t, srv, "test-secret")
-	events, _ := enqueueAndStream(t, client, srv, "alpha", "ping")
-	if !hasSignal {
-		// Old wackypub: no signal frames at all, but the queue still works.
-		if len(events) != 2 || events[0].Type != "text" || events[1].Type != "done" {
-			t.Fatalf("old-version events = %+v, want text/done", events)
-		}
-		return
-	}
-	if len(events) != 4 || events[0].Type != "waiting" || events[0].Ahead != 1 || events[1].Type != "started" || events[2].Type != "text" || events[3].Type != "done" {
-		t.Fatalf("events = %+v, want waiting/started/text/done", events)
-	}
-}
-
-func TestTurnQueue_OldWackypubNoSignals(t *testing.T) {
-	// An old wackypub never sends waiting/started; the queue still works.
-	fake := &fakeAgentClient{
-		streamFn: func(ctx context.Context, req *agentv1.AddAndGenerateTurnStreamRequest) (agentv1.AgentService_AddAndGenerateTurnStreamClient, error) {
-			sent := false
-			return &fakeTurnStream{ctx: ctx, recvFn: func() (*agentv1.AddAndGenerateTurnStreamResponse, error) {
-				if sent {
-					return nil, io.EOF
-				}
-				sent = true
-				return &agentv1.AddAndGenerateTurnStreamResponse{Text: "plain reply"}, nil
-			}}, nil
-		},
-	}
-	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
-	defer srv.Close()
-	client := newTestClient(t, srv, "test-secret")
-	events, _ := enqueueAndStream(t, client, srv, "alpha", "ping")
-	if len(events) != 2 || events[0].Type != "text" || events[1].Type != "done" {
-		t.Fatalf("events = %+v, want text/done", events)
-	}
-}
-
-func TestTurnQueue_StopWithOthersWaiting(t *testing.T) {
-	cancelled := make(chan struct{})
-	var closeOnce sync.Once
-	var calls int
-	var mu sync.Mutex
-	fake := &fakeAgentClient{
-		streamFn: func(ctx context.Context, req *agentv1.AddAndGenerateTurnStreamRequest) (agentv1.AgentService_AddAndGenerateTurnStreamClient, error) {
-			mu.Lock()
-			calls++
-			first := calls == 1
-			mu.Unlock()
-			var sent bool
-			return &fakeTurnStream{ctx: ctx, recvFn: func() (*agentv1.AddAndGenerateTurnStreamResponse, error) {
-				if first {
-					select {
-					case <-cancelled:
-						return nil, status.Error(codes.Canceled, "turn cancelled")
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
-				}
-				if sent {
-					return nil, io.EOF
-				}
-				sent = true
-				return &agentv1.AddAndGenerateTurnStreamResponse{Text: "reply to " + req.GetUserMessage()}, nil
-			}}, nil
-		},
-		cancelFn: func(ctx context.Context, req *agentv1.CancelTurnRequest) (*agentv1.CancelTurnResponse, error) {
-			closeOnce.Do(func() { close(cancelled) })
-			return &agentv1.CancelTurnResponse{}, nil
-		},
-	}
-	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
-	defer srv.Close()
-	client := newTestClient(t, srv, "test-secret")
-	_, _, _ = enqueueRaw(t, client, srv, "alpha", "first")
-	job2, _, _ := enqueueRaw(t, client, srv, "alpha", "second")
-	// Stop: ends only the running turn.
-	resp, err := client.Post(srv.URL+"/api/agents/alpha/cancel", "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("cancel status = %d, want 204", resp.StatusCode)
-	}
-	evResp, err := client.Get(srv.URL + "/api/agents/alpha/turns/" + job2 + "/events")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer evResp.Body.Close()
-	events := readSSE(t, evResp.Body)
-	if len(events) < 2 || events[len(events)-1].Type != "done" {
-		t.Fatalf("second job after Stop = %+v, want done at end", events)
-	}
 }

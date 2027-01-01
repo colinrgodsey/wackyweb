@@ -5,7 +5,7 @@ go 1.26.6
 toolchain go1.26.12
 
 require (
-	github.com/colinrgodsey/wackypub v0.0.0-20261221184246-d8aed561694a
+	github.com/colinrgodsey/wackypub v0.0.0-20270101022342-17ff8bcf0811
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )
