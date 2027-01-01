@@ -497,6 +497,7 @@ function createEnv() {
   };
   const watch = new Channel();
   const turns = new Channel();
+  const envState = { waitingJobs: [], lostJobs: [], deleted: [], posts: [] };
   const stored = { turns: PRIOR_TURNS.slice() };
 
   const fetch = async (url, opts = {}) => {
@@ -513,10 +514,24 @@ function createEnv() {
     }
     if (url.startsWith("/api/agents/demo/watch")) return { ok: true, status: 200, body: watch.body() };
     if (url === "/api/agents/demo/turns" && method === "POST") {
-      return { ok: true, status: 202, json: async () => ({ job_id: "job-1", queued: false, ahead: 0 }) };
+      envState.posts.push(opts.body);
+      return { ok: true, status: 202, json: async () => ({ job_id: "job-1" }) };
     }
     if (url === "/api/agents/demo/turns/job-1/events") {
       return { ok: true, status: 200, body: turns.body() };
+    }
+    if (url === "/api/agents/demo/turns/waiting") {
+      return jsonResponse({ jobs: envState.waitingJobs || [], signalSupported: envState.signalSupported !== false });
+    }
+    if (url === "/api/agents/demo/turns/lost") {
+      return jsonResponse({ lost: envState.lostJobs || [] });
+    }
+    if (url.startsWith("/api/agents/demo/turns/")) {
+      if (method === "DELETE" && url.endsWith("/events")) return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
+      if (method === "DELETE") {
+        envState.deleted.push(url);
+        return { ok: true, status: 204, json: async () => ({}), text: async () => "" };
+      }
     }
     return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
   };
@@ -561,7 +576,7 @@ function createEnv() {
   const record = (t) => {
     stored.turns.push(t);
   };
-  return { ctx, doc, watch, turns, stored, record };
+  return { ctx, doc, watch, turns, stored, record, envState };
 }
 
 const tick = () => new Promise((res) => setTimeout(res, 0));
@@ -1233,4 +1248,58 @@ test("outside tap closes a pinned casual tooltip at 390px", async () => {
 
   await widget.fire("click", {});
   assert.equal(widget.getAttribute("data-open"), "true");
+});
+
+test("withdrawn event is terminal and does not print stream-ended", async () => {
+  const env = createEnv();
+  const { ctx, doc, turns } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  doc.querySelector("#message").value = "wait for me";
+  const sendPromise = doc.querySelector("#send-form").fire("submit", { preventDefault() {} });
+  await settle();
+  turns.pushEvent({ type: "waiting", ahead: 1 });
+  await settle();
+  turns.pushEvent({ type: "withdrawn" });
+  turns.close();
+  await sendPromise;
+  await settle();
+  assert.equal(doc.querySelector("#transcript").textContent.includes("Stream ended unexpectedly"), false);
+  assert.equal(doc.querySelector("#transcript").textContent.includes("Queued message withdrawn."), true);
+});
+
+test("reload while waiting restores the queued message with a withdraw button", async () => {
+  const env = createEnv();
+  const { ctx, doc, envState } = env;
+  envState.waitingJobs = [{ job_id: "job-9", message: "still waiting", state: "waiting", ahead: 1, enqueued_at: "2026-12-31T00:00:00Z" }];
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  const text = doc.querySelector("#transcript").textContent;
+  assert.equal(text.includes("still waiting"), true);
+  assert.equal(text.includes("Queued - 1 ahead"), true);
+  const btn = doc.querySelector(".withdraw-button");
+  assert.ok(btn, "withdraw button present for a waiting restored job");
+  btn.fire("click");
+  await settle();
+  assert.equal(envState.deleted.length, 1);
+  assert.equal(envState.deleted[0], "/api/agents/demo/turns/job-9");
+});
+
+test("lost message dismisses and resend posts then dismisses", async () => {
+  const env = createEnv();
+  const { ctx, doc, envState } = env;
+  envState.lostJobs = [{ job_id: "lost-1", agent_id: "demo", message: "was waiting", enqueued_at: "2026-12-31T00:00:00Z" }];
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  assert.equal(doc.querySelector("#transcript").textContent.includes("Lost in a restart: was waiting"), true);
+  const buttons = [...doc.querySelectorAll("button")].filter((b) => b.textContent === "Resend");
+  assert.equal(buttons.length, 1);
+  buttons[0].fire("click");
+  await settle();
+  assert.equal(envState.posts.length, 1);
+  assert.equal(JSON.parse(envState.posts[0]).message, "was waiting");
+  assert.equal(envState.deleted.includes("/api/agents/demo/turns/lost/lost-1"), true);
 });

@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +21,7 @@ import (
 // queueFake records every message it receives and blocks Recv on
 // release for the first call only, emitting started for the first call
 // so the agent becomes signal-capable.
-func queueFake(t *testing.T, release chan struct{}) (*fakeAgentClient, *[]string) {
+func queueFake(t *testing.T, release chan struct{}) (*fakeAgentClient, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	seen := []string{}
@@ -52,7 +54,14 @@ func queueFake(t *testing.T, release chan struct{}) (*fakeAgentClient, *[]string
 			}}, nil
 		},
 	}
-	return fake, &seen
+	seenOf := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(seen))
+		copy(out, seen)
+		return out
+	}
+	return fake, seenOf
 }
 
 func enqueueRaw(t *testing.T, client *http.Client, srv *httptest.Server, agentID, message string) string {
@@ -197,8 +206,8 @@ func TestTurnQueue_TwoBrowsersOneAgent(t *testing.T) {
 		return len(body.Jobs) == 2
 	})
 	close(release)
-	if len(*seen) != 2 {
-		t.Fatalf("seen = %v, want both browsers' messages", *seen)
+	if len(seen()) != 2 {
+		t.Fatalf("seen = %v, want both browsers' messages", seen())
 	}
 }
 
@@ -244,6 +253,131 @@ func TestTurnQueue_RestartReportsOnlyWaiting(t *testing.T) {
 	}
 	if len(body.Lost) != 1 || body.Lost[0].Message != "waiting one" {
 		t.Fatalf("lost = %+v, want only the waiting message", body.Lost)
+	}
+	close(release)
+}
+
+func TestTurnQueue_LostEmptyWhileLiveJobWaits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.json")
+	release := make(chan struct{})
+	fake, _ := queueFake(t, release)
+	srv1 := httptest.NewServer(NewWithOptions(fake, "/ws", Options{Token: "test-secret", QueueJournalPath: path}))
+	defer srv1.Close()
+	client := newTestClient(t, srv1, "test-secret")
+	_ = enqueueRaw(t, client, srv1, "alpha", "running one")
+	_ = enqueueRaw(t, client, srv1, "alpha", "waiting one")
+	waitForCondition(t, "two live jobs", func() bool {
+		resp, err := client.Get(srv1.URL + "/api/agents/alpha/turns/waiting")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Jobs []waitingJobView `json:"jobs"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		return len(body.Jobs) == 2
+	})
+	// While the server is running, /turns/lost must not report live jobs.
+	resp, err := client.Get(srv1.URL + "/api/agents/alpha/turns/lost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Lost []journalEntry `json:"lost"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Lost) != 0 {
+		t.Fatalf("live jobs reported as lost: %+v", body.Lost)
+	}
+	close(release)
+}
+
+func TestJobStore_PruneFinishedKeepsRunning(t *testing.T) {
+	js := newJobStore()
+	running := &turnJob{id: "running", agentID: "a", doneCh: make(chan struct{}), notify: make(chan struct{})}
+	js.add(running)
+	for i := 0; i < maxFinishedJobs+5; i++ {
+		j := &turnJob{id: fmt.Sprintf("done-%d", i), agentID: "a", doneCh: make(chan struct{}), notify: make(chan struct{})}
+		j.mu.Lock()
+		j.terminal = true
+		j.mu.Unlock()
+		js.add(j)
+	}
+	js.pruneFinished()
+	if js.get("running") == nil {
+		t.Fatal("running job pruned")
+	}
+	finished := 0
+	for _, id := range js.order {
+		if j, ok := js.jobs[id]; ok && j.isTerminal() {
+			finished++
+		}
+	}
+	if finished != maxFinishedJobs {
+		t.Fatalf("finished retained = %d, want %d", finished, maxFinishedJobs)
+	}
+}
+
+func TestTurnQueue_TwoViewersWakePromptly(t *testing.T) {
+	release := make(chan struct{})
+	fake, _ := queueFake(t, release)
+	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
+	defer srv.Close()
+	client := newTestClient(t, srv, "test-secret")
+	jobID := enqueueRaw(t, client, srv, "alpha", "first")
+	readFirstEvent := func(resp *http.Response) (turnEvent, error) {
+		reader := bufio.NewReader(resp.Body)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return turnEvent{}, err
+			}
+			if strings.HasPrefix(line, "data: ") {
+				var ev turnEvent
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
+					return turnEvent{}, err
+				}
+				return ev, nil
+			}
+		}
+	}
+	type result struct {
+		ev  turnEvent
+		err error
+	}
+	resCh := make(chan result, 2)
+	for i := 0; i < 2; i++ {
+		resp, err := client.Get(srv.URL + "/api/agents/alpha/turns/" + jobID + "/events")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func(r *http.Response) {
+			ev, err := readFirstEvent(r)
+			_ = r.Body.Close()
+			resCh <- result{ev, err}
+		}(resp)
+	}
+	// Both viewers must see the started frame promptly (not after the
+	// 25s heartbeat).
+	seen := 0
+	deadline := time.After(5 * time.Second)
+	for seen < 2 {
+		select {
+		case r := <-resCh:
+			if r.err != nil {
+				t.Fatalf("viewer read: %v", r.err)
+			}
+			if r.ev.Type != "started" {
+				t.Fatalf("first event = %+v, want started", r.ev)
+			}
+			seen++
+		case <-deadline:
+			t.Fatalf("only %d of 2 viewers woke promptly", seen)
+		}
 	}
 	close(release)
 }

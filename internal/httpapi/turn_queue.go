@@ -35,7 +35,8 @@ type turnJob struct {
 	terminal     bool
 	withdrawn    bool
 	doneCh       chan struct{}
-	notify       chan struct{}
+	notify       chan struct{} // closed and replaced on publish (broadcast)
+	ctx          context.Context
 	cancel       context.CancelFunc
 }
 
@@ -67,7 +68,8 @@ func (js *jobStore) get(id string) *turnJob {
 	return js.jobs[id]
 }
 
-// pruneFinished drops the oldest finished jobs when over the cap.
+// pruneFinished drops the oldest finished jobs while more than
+// maxFinishedJobs are retained, preserving non-terminal entries.
 func (js *jobStore) pruneFinished() {
 	js.mu.Lock()
 	defer js.mu.Unlock()
@@ -77,16 +79,20 @@ func (js *jobStore) pruneFinished() {
 			finished++
 		}
 	}
-	for finished > maxFinishedJobs && len(js.order) > 0 {
-		id := js.order[0]
-		if j, ok := js.jobs[id]; ok && j.isTerminal() {
-			delete(js.jobs, id)
-			js.order = js.order[1:]
-			finished--
-		} else {
-			break
-		}
+	if finished <= maxFinishedJobs {
+		return
 	}
+	kept := js.order[:0]
+	for _, id := range js.order {
+		j, ok := js.jobs[id]
+		if ok && j.isTerminal() && finished > maxFinishedJobs {
+			delete(js.jobs, id)
+			finished--
+			continue
+		}
+		kept = append(kept, id)
+	}
+	js.order = kept
 }
 
 func (js *jobStore) noteSignal(agentID string) {
@@ -105,6 +111,7 @@ type waitingJobView struct {
 	JobID      string `json:"job_id"`
 	Message    string `json:"message"`
 	State      string `json:"state"` // "waiting" | "running"
+	Ahead      int    `json:"ahead"` // live jobs ahead of this one
 	EnqueuedAt string `json:"enqueued_at"`
 }
 
@@ -112,6 +119,7 @@ func (js *jobStore) waitingFor(agentID string) []waitingJobView {
 	js.mu.Lock()
 	defer js.mu.Unlock()
 	var out []waitingJobView
+	ahead := 0
 	for _, id := range js.order {
 		j, ok := js.jobs[id]
 		if !ok || j.agentID != agentID || j.isTerminal() {
@@ -121,7 +129,8 @@ func (js *jobStore) waitingFor(agentID string) []waitingJobView {
 		if j.isStarted() {
 			state = "running"
 		}
-		out = append(out, waitingJobView{JobID: j.id, Message: j.message, State: state, EnqueuedAt: j.enqueuedAt.Format(time.RFC3339)})
+		out = append(out, waitingJobView{JobID: j.id, Message: j.message, State: state, Ahead: ahead, EnqueuedAt: j.enqueuedAt.Format(time.RFC3339)})
+		ahead++
 	}
 	return out
 }
@@ -142,10 +151,8 @@ func (j *turnJob) publish(ev turnEvent) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.events = append(j.events, ev)
-	select {
-	case j.notify <- struct{}{}:
-	default:
-	}
+	close(j.notify)
+	j.notify = make(chan struct{})
 	if ev.Type == "done" || ev.Type == "cancelled" || ev.Type == "error" || ev.Type == "withdrawn" {
 		if !j.terminal {
 			j.terminal = true
@@ -154,12 +161,12 @@ func (j *turnJob) publish(ev turnEvent) {
 	}
 }
 
-func (j *turnJob) snapshot() ([]turnEvent, bool) {
+func (j *turnJob) snapshot() ([]turnEvent, bool, <-chan struct{}) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	out := make([]turnEvent, len(j.events))
 	copy(out, j.events)
-	return out, j.terminal
+	return out, j.terminal, j.notify
 }
 
 // runTurnJob opens the stream for one job on a detached context, so
@@ -169,11 +176,8 @@ func (s *Server) runTurnJob(job *turnJob) {
 		tok := s.pushWatcher.BeginLocalTurn(job.agentID, strings.TrimSpace(job.pushEndpoint))
 		defer s.pushWatcher.EndLocalTurn(tok)
 	}
-	ctx, cancel := context.WithCancel(context.WithoutCancel(context.Background()))
-	job.mu.Lock()
-	job.cancel = cancel
-	job.mu.Unlock()
-	defer cancel()
+	ctx := job.ctx
+	defer job.cancel()
 	stream, err := s.agents.AddAndGenerateTurnStream(ctx, &agentv1.AddAndGenerateTurnStreamRequest{
 		AgentId:       job.agentID,
 		UserMessage:   job.message,
@@ -210,12 +214,14 @@ func (s *Server) runTurnJob(job *turnJob) {
 		if ev, ok := eventFromChunk(resp); ok {
 			if resp.GetWaiting() || resp.GetStarted() {
 				s.jobs.noteSignal(job.agentID)
-				if resp.GetStarted() {
-					job.mu.Lock()
-					job.started = true
-					job.mu.Unlock()
-					s.journalRemove(job)
-				}
+			}
+			// Any non-waiting frame means the turn has begun, even
+			// when the backend sends no started signal.
+			if !resp.GetWaiting() {
+				job.mu.Lock()
+				job.started = true
+				job.mu.Unlock()
+				s.journalRemove(job)
 			}
 			job.publish(ev)
 		}
@@ -228,6 +234,7 @@ func (s *Server) enqueueTurn(agentID, message, pushEndpoint string) *turnJob {
 	if _, err := rand.Read(suffix); err != nil {
 		panic(err)
 	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(context.Background()))
 	job := &turnJob{
 		id:           fmt.Sprintf("%d-%s", time.Now().UnixNano(), hex.EncodeToString(suffix)),
 		agentID:      agentID,
@@ -235,7 +242,9 @@ func (s *Server) enqueueTurn(agentID, message, pushEndpoint string) *turnJob {
 		pushEndpoint: pushEndpoint,
 		enqueuedAt:   time.Now(),
 		doneCh:       make(chan struct{}),
-		notify:       make(chan struct{}, 1),
+		notify:       make(chan struct{}),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 	s.jobs.add(job)
 	s.journalAdd(job)
@@ -248,19 +257,20 @@ func (s *Server) enqueueTurn(agentID, message, pushEndpoint string) *turnJob {
 // for the agent (an older wackypub cannot tell waiting from running).
 func (s *Server) withdrawTurn(jobID string) bool {
 	job := s.jobs.get(jobID)
-	if job == nil || job.isTerminal() || job.isStarted() {
+	if job == nil {
 		return false
 	}
 	if !s.jobs.signalSupported(job.agentID) {
 		return false
 	}
 	job.mu.Lock()
+	if job.terminal || job.started || job.withdrawn {
+		job.mu.Unlock()
+		return false
+	}
 	job.withdrawn = true
 	cancel := job.cancel
 	job.mu.Unlock()
-	if cancel == nil {
-		return false
-	}
 	cancel()
 	return true
 }
@@ -284,6 +294,10 @@ func (s *Server) handleEnqueueTurn(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWithdrawTurn(w http.ResponseWriter, r *http.Request) {
+	if job := s.jobs.get(r.PathValue("job")); job == nil || job.agentID != r.PathValue("id") {
+		http.Error(w, "no such job", http.StatusNotFound)
+		return
+	}
 	if !s.withdrawTurn(r.PathValue("job")) {
 		http.Error(w, "no waiting turn with that id", http.StatusConflict)
 		return
@@ -304,7 +318,7 @@ func (s *Server) handleWaitingList(w http.ResponseWriter, r *http.Request) {
 // left off. The stream wakes on publish, not on a poll timer.
 func (s *Server) handleTurnEvents(w http.ResponseWriter, r *http.Request) {
 	job := s.jobs.get(r.PathValue("job"))
-	if job == nil {
+	if job == nil || job.agentID != r.PathValue("id") {
 		http.Error(w, "unknown job", http.StatusNotFound)
 		return
 	}
@@ -320,7 +334,7 @@ func (s *Server) handleTurnEvents(w http.ResponseWriter, r *http.Request) {
 	defer heartbeat.Stop()
 	sent := 0
 	for {
-		events, terminal := job.snapshot()
+		events, terminal, notifyCh := job.snapshot()
 		for ; sent < len(events); sent++ {
 			if !writeEvent(w, flusher, canFlush, events[sent]) {
 				return
@@ -332,7 +346,7 @@ func (s *Server) handleTurnEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-job.notify:
+		case <-notifyCh:
 		case <-job.doneCh:
 		case <-heartbeat.C:
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
@@ -351,7 +365,7 @@ func (s *Server) handleLostTurns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDismissLost(w http.ResponseWriter, r *http.Request) {
-	if !s.journalDismiss(r.PathValue("job")) {
+	if !s.journalDismiss(r.PathValue("job"), r.PathValue("id")) {
 		http.Error(w, "no lost turn with that id", http.StatusConflict)
 		return
 	}

@@ -895,8 +895,13 @@ async function restoreWaitingJobs(id, gen) {
       const note = document.createElement("li");
       note.className = "turn-note queued-note";
       const label = document.createElement("span");
-      label.textContent = job.state === "running" ? "Running" : "Queued";
       note.appendChild(label);
+      const setLabel = (ahead, state) => {
+        label.textContent = state === "running" || ahead < 0
+          ? "Running"
+          : ahead > 0 ? "Queued - " + ahead + " ahead" : "Queued";
+      };
+      setLabel(job.ahead ?? -1, job.state);
       if (body.signalSupported && job.state === "waiting") {
         const withdraw = document.createElement("button");
         withdraw.type = "button";
@@ -907,15 +912,27 @@ async function restoreWaitingJobs(id, gen) {
             method: "DELETE",
             credentials: "same-origin",
           });
-          if (del.ok) {
-            note.remove();
-            appendNote("Queued message withdrawn.");
-          }
+          if (del.ok) note.remove();
         });
         note.appendChild(withdraw);
       }
       $("#transcript").appendChild(note);
       scrollTranscriptToBottom();
+      // Follow the job's live stream so the note updates and clears
+      // when the turn starts or finishes.
+      (async () => {
+        try {
+          const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id) + "/events", { credentials: "same-origin" });
+          if (!res.ok || !res.body) return;
+          await readEvents(res.body, (ev) => {
+            if (ev.type === "waiting") setLabel(ev.ahead || 0, "waiting");
+            else if (ev.type === "started" || ev.type === "text" || ev.type === "tool_call" || ev.type === "tool_update" || ev.type === "warning") setLabel(-1, "running");
+            else if (ev.type === "done" || ev.type === "cancelled" || ev.type === "error" || ev.type === "withdrawn") note.remove();
+          });
+        } catch {
+          // Stream closed (page/agent changed); the note stays until the next open.
+        }
+      })();
     }
   } catch {
     // Waiting list is best-effort: the live stream still shows progress.
@@ -941,10 +958,13 @@ async function restoreLostJobs(id, gen) {
       resend.className = "withdraw-button";
       resend.textContent = "Resend";
       resend.addEventListener("click", async () => {
-        $("#message").value = entry.message;
-        await $("#send-form").requestSubmit();
-        await dismissLost(id, entry.job_id);
-        note.remove();
+        const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: entry.message }),
+          credentials: "same-origin",
+        });
+        if (res.ok && await dismissLost(id, entry.job_id)) note.remove();
       });
       note.appendChild(resend);
       const dismiss = document.createElement("button");
@@ -2740,6 +2760,10 @@ $("#send-form").addEventListener("submit", async (e) => {
         case "cancelled":
           sawTerminal = true;
           appendNote("Turn cancelled.");
+          break;
+        case "withdrawn":
+          sawTerminal = true;
+          appendNote("Queued message withdrawn.");
           break;
         case "done":
           sawTerminal = true;

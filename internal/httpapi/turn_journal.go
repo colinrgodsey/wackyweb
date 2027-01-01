@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -23,13 +24,18 @@ type journalEntry struct {
 }
 
 type turnJournal struct {
-	mu      sync.Mutex
-	path    string
-	entries map[string]journalEntry
+	mu   sync.Mutex
+	path string
+	// lost holds entries still present when the server started: they
+	// were waiting when the previous run stopped. Returned only by
+	// journalLostFor and removed only by journalDismiss.
+	lost map[string]journalEntry
+	// waiting holds live jobs of the current run, removed at started.
+	waiting map[string]journalEntry
 }
 
 func newTurnJournal(path string) *turnJournal {
-	j := &turnJournal{path: path, entries: make(map[string]journalEntry)}
+	j := &turnJournal{path: path, lost: make(map[string]journalEntry), waiting: make(map[string]journalEntry)}
 	if path == "" {
 		return j
 	}
@@ -40,11 +46,11 @@ func newTurnJournal(path string) *turnJournal {
 		}
 		return j
 	}
-	if err := json.Unmarshal(data, &j.entries); err != nil {
+	if err := json.Unmarshal(data, &j.lost); err != nil {
 		log.Printf("wackyweb: queue journal parse: %v", err)
-		j.entries = make(map[string]journalEntry)
+		j.lost = make(map[string]journalEntry)
 	}
-	for _, e := range j.entries {
+	for _, e := range j.lost {
 		log.Printf("wackyweb: queued turn %s for agent %q was lost in a restart", e.JobID, e.AgentID)
 	}
 	return j
@@ -54,8 +60,19 @@ func (j *turnJournal) saveLocked() {
 	if j.path == "" {
 		return
 	}
-	data, err := json.Marshal(j.entries)
+	union := make(map[string]journalEntry, len(j.lost)+len(j.waiting))
+	for k, v := range j.lost {
+		union[k] = v
+	}
+	for k, v := range j.waiting {
+		union[k] = v
+	}
+	data, err := json.Marshal(union)
 	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(j.path), 0700); err != nil {
+		log.Printf("wackyweb: queue journal write: %v", err)
 		return
 	}
 	tmp := j.path + ".tmp"
@@ -74,7 +91,7 @@ func (s *Server) journalAdd(job *turnJob) {
 	}
 	s.journal.mu.Lock()
 	defer s.journal.mu.Unlock()
-	s.journal.entries[job.id] = journalEntry{JobID: job.id, AgentID: job.agentID, Message: job.message, EnqueuedAt: job.enqueuedAt.Format(time.RFC3339)}
+	s.journal.waiting[job.id] = journalEntry{JobID: job.id, AgentID: job.agentID, Message: job.message, EnqueuedAt: job.enqueuedAt.Format(time.RFC3339)}
 	s.journal.saveLocked()
 }
 
@@ -84,22 +101,23 @@ func (s *Server) journalRemove(job *turnJob) {
 	}
 	s.journal.mu.Lock()
 	defer s.journal.mu.Unlock()
-	if _, ok := s.journal.entries[job.id]; ok {
-		delete(s.journal.entries, job.id)
+	if _, ok := s.journal.waiting[job.id]; ok {
+		delete(s.journal.waiting, job.id)
 		s.journal.saveLocked()
 	}
 }
 
-func (s *Server) journalDismiss(jobID string) bool {
+func (s *Server) journalDismiss(jobID, agentID string) bool {
 	if s.journal == nil {
 		return false
 	}
 	s.journal.mu.Lock()
 	defer s.journal.mu.Unlock()
-	if _, ok := s.journal.entries[jobID]; !ok {
+	e, ok := s.journal.lost[jobID]
+	if !ok || e.AgentID != agentID {
 		return false
 	}
-	delete(s.journal.entries, jobID)
+	delete(s.journal.lost, jobID)
 	s.journal.saveLocked()
 	return true
 }
@@ -111,7 +129,7 @@ func (s *Server) journalLostFor(agentID string) []journalEntry {
 	s.journal.mu.Lock()
 	defer s.journal.mu.Unlock()
 	var out []journalEntry
-	for _, e := range s.journal.entries {
+	for _, e := range s.journal.lost {
 		if e.AgentID == agentID {
 			out = append(out, e)
 		}
