@@ -26,15 +26,16 @@ const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 
 // Options configures optional gateway settings for reverse-proxy, container, PWA, and
 // Web Push deployments.
 type Options struct {
-	Token          string
-	TokenStore     *auth.TokenStore
-	ExternalLinks  []config.ExternalLink
-	AppName        string
-	PublicOrigin   string
-	TrustedProxies []netip.Prefix
-	PushSender     *push.Sender
-	PushWatcher    *push.Watcher
-	LogWriter      io.Writer
+	Token            string
+	TokenStore       *auth.TokenStore
+	ExternalLinks    []config.ExternalLink
+	AppName          string
+	PublicOrigin     string
+	TrustedProxies   []netip.Prefix
+	PushSender       *push.Sender
+	PushWatcher      *push.Watcher
+	LogWriter        io.Writer
+	QueueJournalPath string
 }
 
 // Server is the HTTP gateway in front of a wackypub stdio-serve or tcp-bridge child.
@@ -52,6 +53,8 @@ type Server struct {
 	sessions       *auth.Sessions
 	limiter        *auth.LoginLimiter
 	busy           busyCache
+	jobs           *jobStore
+	journal        *turnJournal
 	watches        watchTracker
 	spTextCache    scratchpadTextCache
 	mux            *http.ServeMux
@@ -106,6 +109,8 @@ func NewWithOptions(agents wackyclient.AgentClient, wsDir string, opts Options) 
 	}
 	s.mux = http.NewServeMux()
 	s.routes()
+	s.jobs = newJobStore()
+	s.journal = newTurnJournal(opts.QueueJournalPath)
 	return s
 }
 
@@ -143,7 +148,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/agents/busy", s.requireSession(s.handleAgentsBusy))
 	s.mux.HandleFunc("GET /api/agents/{id}/history", s.requireSession(s.handleHistory))
 	s.mux.HandleFunc("GET /api/agents/{id}/watch", s.requireSession(s.handleWatchSession))
-	s.mux.HandleFunc("POST /api/agents/{id}/turns", s.requireSession(s.handleSendTurn))
+	s.mux.HandleFunc("POST /api/agents/{id}/turns", s.requireSession(s.handleEnqueueTurn))
+	s.mux.HandleFunc("GET /api/agents/{id}/turns/waiting", s.requireSession(s.handleWaitingList))
+	s.mux.HandleFunc("GET /api/agents/{id}/turns/{job}/events", s.requireSession(s.handleTurnEvents))
+	s.mux.HandleFunc("DELETE /api/agents/{id}/turns/{job}", s.requireSession(s.handleWithdrawTurn))
+	s.mux.HandleFunc("GET /api/agents/{id}/turns/lost", s.requireSession(s.handleLostTurns))
+	s.mux.HandleFunc("DELETE /api/agents/{id}/turns/lost/{job}", s.requireSession(s.handleDismissLost))
 	s.mux.HandleFunc("POST /api/agents/{id}/cancel", s.requireSession(s.handleCancelTurn))
 	s.mux.HandleFunc("GET /api/agents/{id}/scratchpads", s.requireSession(s.handleListScratchpads))
 	s.mux.HandleFunc("GET /api/agents/{id}/scratchpads/{entry}", s.requireSession(s.handleGetScratchpad))

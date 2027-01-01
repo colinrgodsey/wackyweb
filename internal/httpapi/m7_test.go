@@ -415,6 +415,17 @@ func TestSSEHeartbeatDuringQuietStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var ack struct {
+		JobID string `json:"job_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ack); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	resp, err = client.Get(srv.URL + "/api/agents/alpha/turns/" + ack.JobID + "/events")
+	if err != nil {
+		t.Fatal(err)
+	}
 	raw, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	body := string(raw)

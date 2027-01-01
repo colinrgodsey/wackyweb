@@ -31,6 +31,7 @@ let seenSeqs = new Set();
 let historyGen = 0;
 let tailModelState = null;
 let streamAbort = null;
+let restoreAbortControllers = [];
 let activeLocalTurn = null;
 let watchAbort = null;
 let watchReconnectTimer = null;
@@ -881,8 +882,129 @@ function updateAgentTurnCount(agentId, count) {
   }
 }
 
+// restoreWaitingJobs re-renders messages that are waiting in wackypub's
+// line (or already running) for this agent, so a reload or a second
+// browser sees them with their text and state.
+async function restoreWaitingJobs(id, gen, signal) {
+  try {
+    const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/waiting", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const body = await res.json();
+    if (currentAgent !== id || historyGen !== gen) return;
+    for (const job of body.jobs || []) {
+      // A running job's message is already in session history; only
+      // waiting jobs get a bubble here.
+      if (job.state !== "waiting") continue;
+      appendUserBubble(job.message, true);
+      const note = document.createElement("li");
+      note.className = "turn-note queued-note";
+      const label = document.createElement("span");
+      note.appendChild(label);
+      let withdrawBtn = null;
+      const setLabel = (ahead, state) => {
+        label.textContent = state === "running" || ahead < 0
+          ? "Running"
+          : ahead > 0 ? "Queued — " + ahead + " ahead" : "Queued — agent busy";
+        if (withdrawBtn && state === "running") withdrawBtn.hidden = true;
+      };
+      setLabel(job.ahead ?? -1, job.state);
+      if (body.signalSupported && job.state === "waiting") {
+        withdrawBtn = document.createElement("button");
+        withdrawBtn.type = "button";
+        withdrawBtn.className = "withdraw-button";
+        withdrawBtn.textContent = "Withdraw";
+        withdrawBtn.addEventListener("click", async () => {
+          const del = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id), {
+            method: "DELETE",
+            credentials: "same-origin",
+          });
+          if (del.ok) note.remove();
+        });
+        note.appendChild(withdrawBtn);
+      }
+      $("#transcript").appendChild(note);
+      scrollTranscriptToBottom();
+      // Follow the job's live stream so the note updates and clears
+      // when the turn starts or finishes.
+      (async () => {
+        try {
+          const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id) + "/events", { credentials: "same-origin", signal });
+          if (!res.ok || !res.body) return;
+          await readEvents(res.body, (ev) => {
+            if (ev.type === "waiting") setLabel(ev.ahead || 0, "waiting");
+            else if (ev.type === "started" || ev.type === "text" || ev.type === "tool_call" || ev.type === "tool_update" || ev.type === "warning") setLabel(-1, "running");
+            else if (ev.type === "done" || ev.type === "cancelled" || ev.type === "error" || ev.type === "withdrawn") note.remove();
+          });
+        } catch {
+          // Stream closed (page/agent changed); the note stays until the next open.
+        }
+      })();
+    }
+  } catch {
+    // Waiting list is best-effort: the live stream still shows progress.
+  }
+}
+
+// restoreLostJobs shows messages that were waiting when wackyweb last
+// stopped, once per page load, with a way to dismiss or resend them.
+async function restoreLostJobs(id, gen) {
+  try {
+    const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/lost", { credentials: "same-origin" });
+    if (!res.ok) return;
+    const body = await res.json();
+    if (currentAgent !== id || historyGen !== gen) return;
+    for (const entry of body.lost || []) {
+      const note = document.createElement("li");
+      note.className = "turn-note lost-note";
+      const label = document.createElement("span");
+      label.textContent = "Lost in a restart: " + entry.message;
+      note.appendChild(label);
+      const resend = document.createElement("button");
+      resend.type = "button";
+      resend.className = "withdraw-button";
+      resend.textContent = "Resend";
+      resend.addEventListener("click", async () => {
+        const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: entry.message }),
+          credentials: "same-origin",
+        });
+        if (res.ok && await dismissLost(id, entry.job_id)) note.remove();
+      });
+      note.appendChild(resend);
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "withdraw-button";
+      dismiss.textContent = "Dismiss";
+      dismiss.addEventListener("click", async () => {
+        if (await dismissLost(id, entry.job_id)) note.remove();
+      });
+      note.appendChild(dismiss);
+      $("#transcript").appendChild(note);
+      scrollTranscriptToBottom();
+    }
+  } catch {
+    // Lost list is best-effort.
+  }
+}
+
+async function dismissLost(id, jobId) {
+  try {
+    const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/lost/" + encodeURIComponent(jobId), {
+      method: "DELETE",
+      credentials: "same-origin",
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function openAgent(id) {
   if (streamAbort) streamAbort.abort();
+  for (const c of restoreAbortControllers) c.abort();
+  restoreAbortControllers = [];
   stopSessionWatch();
   clearLiveWatchTurn();
   historyGen++;
@@ -921,6 +1043,10 @@ async function openAgent(id) {
   await syncHistory(id, false);
   if (currentAgent !== id || historyGen !== gen) return;
   updateBusyUI();
+  const restoreAbort = new AbortController();
+  restoreAbortControllers.push(restoreAbort);
+  await restoreWaitingJobs(id, gen, restoreAbort.signal);
+  await restoreLostJobs(id, gen);
   startSessionWatch(id);
 }
 
@@ -2524,12 +2650,67 @@ $("#send-form").addEventListener("submit", async (e) => {
       showLogin();
       return;
     }
-    if (!res.ok || !res.body) {
+    if (!res.ok) {
       appendNote("Request failed (" + res.status + ")", true);
       sawTerminal = true;
       return;
     }
-    await readEvents(res.body, (ev) => {
+    const ack = await res.json();
+    if (!ack || !ack.job_id) {
+      appendNote("Request failed: no job id", true);
+      sawTerminal = true;
+      return;
+    }
+    let queuedNote = null;
+    const showQueued = (ahead) => {
+      if (!queuedNote) {
+        queuedNote = document.createElement("li");
+        queuedNote.className = "turn-note queued-note";
+        $("#transcript").appendChild(queuedNote);
+      }
+      queuedNote.replaceChildren();
+      const label = document.createElement("span");
+      label.textContent = ahead > 0 ? "Queued — " + ahead + " ahead" : "Queued — agent busy";
+      queuedNote.appendChild(label);
+      const withdraw = document.createElement("button");
+      withdraw.type = "button";
+      withdraw.className = "withdraw-button";
+      withdraw.textContent = "Withdraw";
+      withdraw.addEventListener("click", async () => {
+        const del = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(ack.job_id), {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        if (del.ok) {
+          hideQueued();
+          // The "withdrawn" SSE frame prints the note exactly once.
+        }
+      });
+      queuedNote.appendChild(withdraw);
+      queuedNote.hidden = false;
+      scrollTranscriptToBottom();
+    };
+    const hideQueued = () => {
+      if (queuedNote) {
+        queuedNote.hidden = true;
+      }
+    };
+    if (ack.queued) {
+      showQueued(ack.ahead || 0);
+    }
+    const evRes = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(ack.job_id) + "/events", {
+      credentials: "same-origin",
+      signal: ac.signal,
+    });
+    if (!evRes.ok || !evRes.body) {
+      appendNote("Request failed (" + evRes.status + ")", true);
+      sawTerminal = true;
+      return;
+    }
+    await readEvents(evRes.body, (ev) => {
+      // Anything but a waiting notice means the turn has begun, so the
+      // Queued state clears even against a wackypub with no signal.
+      if (ev.type !== "waiting") hideQueued();
       switch (ev.type) {
         case "text":
           localState.streamText += ev.text;
@@ -2577,12 +2758,22 @@ $("#send-form").addEventListener("submit", async (e) => {
           }
           break;
         }
+        case "waiting":
+          showQueued(ev.ahead || 0);
+          break;
+        case "started":
+          hideQueued();
+          break;
         case "warning":
           appendNote("warning: " + ev.text, true);
           break;
         case "cancelled":
           sawTerminal = true;
           appendNote("Turn cancelled.");
+          break;
+        case "withdrawn":
+          sawTerminal = true;
+          appendNote("Queued message withdrawn.");
           break;
         case "done":
           sawTerminal = true;

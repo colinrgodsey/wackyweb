@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -258,6 +257,36 @@ func TestHistoryAndAfterSeq(t *testing.T) {
 	}
 }
 
+// enqueueAndStream posts a turn, asserts a 202 with a job id, and
+// streams that job's events.
+func enqueueAndStream(t *testing.T, client *http.Client, srv *httptest.Server, agentID, message string) ([]turnEvent, int) {
+	t.Helper()
+	resp, err := client.Post(srv.URL+"/api/agents/"+agentID+"/turns", "application/json", strings.NewReader(`{"message":"`+message+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("enqueue status = %d, want 202", resp.StatusCode)
+	}
+	var ack struct {
+		JobID string `json:"job_id"`
+		Ahead int    `json:"ahead"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ack); err != nil {
+		t.Fatal(err)
+	}
+	evResp, err := client.Get(srv.URL + "/api/agents/" + agentID + "/turns/" + ack.JobID + "/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer evResp.Body.Close()
+	if evResp.StatusCode != http.StatusOK {
+		t.Fatalf("events status = %d, want 200", evResp.StatusCode)
+	}
+	return readSSE(t, evResp.Body), ack.Ahead
+}
+
 func TestSendTurnStreamAndSkipUsageChunk(t *testing.T) {
 	chunks := []*agentv1.AddAndGenerateTurnStreamResponse{
 		{Text: "hello "},
@@ -300,19 +329,10 @@ func TestSendTurnStreamAndSkipUsageChunk(t *testing.T) {
 		t.Fatalf("blank message status = %d, want 400", badResp.StatusCode)
 	}
 
-	resp, err := client.Post(srv.URL+"/api/agents/alpha/turns", "application/json", bytes.NewBufferString(`{"message":"ping"}`))
-	if err != nil {
-		t.Fatal(err)
+	events, ahead := enqueueAndStream(t, client, srv, "alpha", "ping")
+	if ahead != 0 {
+		t.Fatalf("first enqueue ahead = %d, want 0", ahead)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("turns status = %d, want 200", resp.StatusCode)
-	}
-	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
-		t.Fatalf("Content-Type = %q, want text/event-stream", ct)
-	}
-
-	events := readSSE(t, resp.Body)
 	if len(events) != 6 {
 		t.Fatalf("got %d events (%+v), want 6", len(events), events)
 	}
@@ -387,8 +407,22 @@ func TestCancelInFlightTurnAndNoInFlightConflict(t *testing.T) {
 			resCh <- streamResult{err: err}
 			return
 		}
-		defer resp.Body.Close()
-		resCh <- streamResult{events: readSSE(t, resp.Body)}
+		var ack struct {
+			JobID string `json:"job_id"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&ack); err != nil {
+			_ = resp.Body.Close()
+			resCh <- streamResult{err: err}
+			return
+		}
+		_ = resp.Body.Close()
+		evResp, err := client.Get(srv.URL + "/api/agents/alpha/turns/" + ack.JobID + "/events")
+		if err != nil {
+			resCh <- streamResult{err: err}
+			return
+		}
+		defer evResp.Body.Close()
+		resCh <- streamResult{events: readSSE(t, evResp.Body)}
 	}()
 
 	select {
