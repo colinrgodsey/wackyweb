@@ -909,17 +909,11 @@ async function restoreWaitingJobs(id, gen, signal) {
         try {
           const evRes = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id) + "/events", { credentials: "same-origin", signal });
           if (!evRes.ok || !evRes.body) return;
-          let moved = false;
           await readEvents(evRes.body, (ev) => {
             if (ev.type === "waiting") {
               setWaitingJob(job.job_id, { ahead: ev.ahead || 0 });
-            } else if (ev.type === "started" || ev.type === "text" || ev.type === "tool_call" || ev.type === "tool_update" || ev.type === "warning") {
-              if (!moved) {
-                moved = true;
-                dropWaitingJob(job.job_id);
-                appendUserBubble(job.message, true);
-                appendStreamingModelTurn();
-              }
+            } else if (ev.type === "started") {
+              setWaitingJob(job.job_id, { started: true });
             } else if (ev.type === "done" || ev.type === "cancelled" || ev.type === "error" || ev.type === "withdrawn") {
               dropWaitingJob(job.job_id);
             }
@@ -997,6 +991,8 @@ async function openAgent(id) {
   // re-subscribes when the agent is opened again.
   for (const st of localTurns.values()) st.ac.abort();
   localTurns.clear();
+  waitingJobs.clear();
+  renderWaitingBlock();
   for (const c of restoreAbortControllers) c.abort();
   restoreAbortControllers = [];
   stopSessionWatch();
@@ -1346,9 +1342,10 @@ function handleWatchEvent(agentId, gen, ev) {
         // A stored user turn means this job has started: drop its
         // waiting row, and remove only its optimistic transcript
         // bubble (never the ones of messages still waiting).
-        for (const [key, job] of [...waitingJobs]) {
+        for (const [key, job] of waitingJobs) {
           if (job.agentId === agentId && String(job.message || "").trim() === String(turn.text || "").trim()) {
             dropWaitingJob(key);
+            break;
           }
         }
         for (const el of $("#transcript").querySelectorAll('li.turn-user[data-optimistic="1"]')) {
@@ -1845,7 +1842,7 @@ function appendUserBubble(text, optimistic) {
   return li;
 }
 
-function appendStreamingModelTurn(anchor) {
+function appendStreamingModelTurn() {
   const li = document.createElement("li");
   li.className = "turn-model";
   li.dataset.optimistic = "1";
@@ -1855,11 +1852,7 @@ function appendStreamingModelTurn(anchor) {
   prose.className = "prose";
   li.appendChild(activity);
   li.appendChild(prose);
-  if (anchor && anchor.parentNode === $("#transcript")) {
-    anchor.insertAdjacentElement("afterend", li);
-  } else {
-    $("#transcript").appendChild(li);
-  }
+  insertTranscriptNode(li);
   scrollTranscriptToBottom();
   return { li, activity, prose };
 }
@@ -2611,9 +2604,9 @@ function renderWaitingBlock() {
     const note = document.createElement("li");
     note.className = "turn-note queued-note";
     const label = document.createElement("span");
-    label.textContent = job.ahead > 0 ? "Queued — " + job.ahead + " ahead" : "Queued — agent busy";
+    label.textContent = job.started ? "Running…" : job.ahead > 0 ? "Queued — " + job.ahead + " ahead" : "Queued — agent busy";
     note.appendChild(label);
-    if (job.withdrawable && job.jobId) {
+    if (job.withdrawable && job.jobId && !job.started) {
       const withdraw = document.createElement("button");
       withdraw.type = "button";
       withdraw.className = "withdraw-button";
@@ -2722,17 +2715,29 @@ async function doSend(message, agentId) {
       credentials: "same-origin",
       signal: ac.signal,
     });
+    const failSend = (noteText) => {
+      dropWaitingJob(pendingKey);
+      if (noteText) appendNote(noteText, true);
+      // Put the text back so a failed send is not lost.
+      if (!$("#message").value.trim()) {
+        $("#message").value = message;
+        resizeComposer();
+      }
+      updateComposer();
+      updateBusyUI();
+    };
     if (res.status === 401) {
+      failSend(null);
       showLogin();
       return;
     }
     if (!res.ok) {
-      appendNote("Request failed (" + res.status + ")", true);
+      failSend("Request failed (" + res.status + ")");
       return;
     }
     const ack = await res.json();
     if (!ack || !ack.job_id) {
-      appendNote("Request failed: no job id", true);
+      failSend("Request failed: no job id");
       return;
     }
     localState.jobId = ack.job_id;
@@ -2747,6 +2752,10 @@ async function doSend(message, agentId) {
     consumeEvents(localState, ack.job_id, agentId, message);
   } catch (err) {
     dropWaitingJob(pendingKey);
+    if (err.name !== "AbortError" && !$("#message").value.trim()) {
+      $("#message").value = message;
+      resizeComposer();
+    }
     if (err.name === "AbortError") {
       if (currentAgent === agentId) appendNote("Cancelled.");
     } else {
@@ -2766,16 +2775,15 @@ async function consumeEvents(localState, jobId, agentId, message) {
   const ac = localState.ac;
   let sawTerminal = false;
   let sawDone = false;
-  const moveToTranscript = () => {
+  const ensureModelBubble = () => {
     if (localState.moved) return;
     localState.moved = true;
     localState.started = true;
-    dropWaitingJob(jobId);
     startedOrder.push(jobId);
-    const userLi = appendUserBubble(message, true);
-    userLi.dataset.jobId = jobId;
+    // Only the model bubble is drawn by the page. The user message
+    // stays in the waiting block until its stored turn arrives over
+    // the watch stream, which inserts before this bubble.
     const modelTurn = appendStreamingModelTurn();
-    localState.userLi = userLi;
     localState.li = modelTurn.li;
     localState.activity = modelTurn.activity;
     localState.prose = modelTurn.prose;
@@ -2802,10 +2810,11 @@ async function consumeEvents(localState, jobId, agentId, message) {
           setWaitingJob(jobId, { ahead: ev.ahead || 0 });
           break;
         case "started":
-          moveToTranscript();
+          localState.started = true;
+          setWaitingJob(jobId, { started: true });
           break;
         case "text":
-          moveToTranscript();
+          ensureModelBubble();
           localState.streamText += ev.text;
           if (!localState.superseded) {
             if (ev.text && !localStreamHasText) {
@@ -2816,7 +2825,7 @@ async function consumeEvents(localState, jobId, agentId, message) {
           }
           break;
         case "tool_call":
-          moveToTranscript();
+          ensureModelBubble();
           localState.liveTools.push({
             id: ev.callId || "",
             name: ev.tool || "tool",
@@ -2828,7 +2837,7 @@ async function consumeEvents(localState, jobId, agentId, message) {
           if (!localState.superseded) rerenderLiveTools();
           break;
         case "tool_update": {
-          moveToTranscript();
+          ensureModelBubble();
           const target = ev.callId
             ? localState.liveTools.find((t) => t.id === ev.callId)
             : localState.liveTools.find((t) => t.name === (ev.tool || "tool") && !t.hasResult);

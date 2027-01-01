@@ -1843,6 +1843,17 @@ button {
   margin: 0;
   padding: 0.5rem 0.75rem 0.25rem;
   border-top: 1px solid var(--border);
+  /* Keep the composer on screen on short phones: the block scrolls
+     on its own instead of pushing the composer down. */
+  max-height: 33vh;
+  overflow-y: auto;
+}
+
+.waiting-block .user-bubble {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .waiting-block .turn-user {

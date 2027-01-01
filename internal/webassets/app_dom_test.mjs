@@ -515,40 +515,45 @@ function createEnv() {
   const fetch = async (url, opts = {}) => {
     const method = (opts.method || "GET").toUpperCase();
     if (url === "/api/agents") {
-      return jsonResponse([{ id: "demo", sessionTurns: stored.turns.length, runtimeValid: true, skills: [] }]);
+      return jsonResponse([{ id: "demo", sessionTurns: stored.turns.length, runtimeValid: true, skills: [] }, { id: "second", sessionTurns: 0, runtimeValid: true, skills: [] }]);
     }
     if (url === "/api/links") return jsonResponse([]);
     if (url === "/api/agents/busy") return jsonResponse({ busy: envState.busy || {} });
     if (url === "/api/push/config") return jsonResponse({ enabled: false, vapidPublicKey: "" });
-    if (url === "/api/agents/demo/history" || url.startsWith("/api/agents/demo/history?")) {
+    if (url.match(/^\/api\/agents\/[^/]+\/history(\?|$)/)) {
       const q = url.includes("after_seq=") ? Number(url.split("after_seq=")[1]) : 0;
       return jsonResponse(stored.turns.filter((t) => t.seq > q));
     }
-    if (url.startsWith("/api/agents/demo/watch")) return { ok: true, status: 200, body: watch.body() };
-    if (url === "/api/agents/demo/turns" && method === "POST") {
+    if (url.match(/^\/api\/agents\/[^/]+\/watch/)) return { ok: true, status: 200, body: watch.body() };
+    if (url.match(/^\/api\/agents\/[^/]+\/turns$/) && method === "POST") {
+      if (envState.failNextPost) {
+        const status = envState.failNextPost;
+        envState.failNextPost = 0;
+        return { ok: false, status, json: async () => ({}), text: async () => "" };
+      }
       envState.posts.push(opts.body);
       const jobId = "job-" + (envState.jobSeq = (envState.jobSeq || 0) + 1);
       if (!jobChannels.has(jobId)) jobChannels.set(jobId, jobId === "job-1" ? turns : new Channel());
       envState.lastJobId = jobId;
       return { ok: true, status: 202, json: async () => ({ job_id: jobId }) };
     }
-    const evMatch = url.match(/^\/api\/agents\/demo\/turns\/([^/]+)\/events$/);
+    const evMatch = url.match(/^\/api\/agents\/[^/]+\/turns\/([^/]+)\/events$/);
     if (evMatch) {
       const ch = jobChannels.get(evMatch[1]);
       if (!ch) return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
       return { ok: true, status: 200, body: ch.body() };
     }
-    if (url === "/api/agents/demo/turns/waiting") {
-      return jsonResponse({ jobs: envState.waitingJobs || [], signalSupported: envState.signalSupported !== false });
+    if (url.match(/^\/api\/agents\/[^/]+\/turns\/waiting$/)) {
+      return jsonResponse({ jobs: (envState.waitingJobs || []).filter((j) => !j.agent_id || j.agent_id === url.split("/")[3]), signalSupported: envState.signalSupported !== false });
     }
-    if (url === "/api/agents/demo/turns/lost") {
+    if (url.match(/^\/api\/agents\/[^/]+\/turns\/lost$/)) {
       return jsonResponse({ lost: envState.lostJobs || [] });
     }
-    if (url === "/api/agents/demo/cancel" && method === "POST") {
+    if (url.match(/^\/api\/agents\/[^/]+\/cancel$/) && method === "POST") {
       envState.cancelCalls = (envState.cancelCalls || 0) + 1;
       return { ok: true, status: 200, json: async () => ({}), text: async () => "" };
     }
-    if (url.startsWith("/api/agents/demo/turns/")) {
+    if (url.match(/^\/api\/agents\/[^/]+\/turns\//)) {
       if (method === "DELETE" && url.endsWith("/events")) return { ok: false, status: 404, json: async () => ({}), text: async () => "" };
       if (method === "DELETE") {
         envState.deleted.push(url);
@@ -1360,10 +1365,12 @@ test("three messages in a row while busy each show Queued with Withdraw", async 
   jobChannels.get("job-2").pushEvent({ type: "waiting", ahead: 1 });
   jobChannels.get("job-3").pushEvent({ type: "waiting", ahead: 2 });
   await settle();
-  const notes = [...doc.querySelectorAll(".queued-note")].filter((n) => !n.hidden);
-  assert.equal(notes.length, 2, "two waiting messages show Queued notes");
-  assert.equal(notes[0].textContent.includes("Queued — 1 ahead"), true);
-  assert.equal(notes[1].textContent.includes("Queued — 2 ahead"), true);
+  const notes = [...doc.querySelectorAll("#waiting-block .queued-note")];
+  assert.equal(notes.length, 3, "all three rows stay in the waiting block");
+  assert.equal(notes[0].textContent.includes("Running…"), true, "started job shows Running");
+  assert.equal(notes[1].textContent.includes("Queued — 1 ahead"), true);
+  assert.equal(notes[2].textContent.includes("Queued — 2 ahead"), true);
+  assert.equal(doc.querySelectorAll("#waiting-block .withdraw-button").length, 2, "only waiting jobs offer Withdraw");
   // The text box stays usable while the agent is busy.
   assert.equal(doc.querySelector("#message").disabled, false);
   assert.equal(doc.querySelector("#send-button").hidden, false);
@@ -1392,7 +1399,7 @@ test("withdrawing the middle message leaves the others in line", async () => {
   jobChannels.get("job-2").pushEvent({ type: "withdrawn" });
   await settle();
   assert.equal(doc.querySelector("#transcript").textContent.includes("Queued message withdrawn."), true);
-  assert.equal([...doc.querySelectorAll(".queued-note")].filter((n) => !n.hidden).length, 1, "only three still queued");
+  assert.equal(doc.querySelectorAll("#waiting-block > li").length, 2, "one and three still in the block");
 });
 
 test("Stop during the first turn leaves two waiting messages in line", async () => {
@@ -1413,7 +1420,7 @@ test("Stop during the first turn leaves two waiting messages in line", async () 
   assert.equal(envState.cancelCalls, 1, "Stop calls CancelTurn once");
   jobChannels.get("job-1").pushEvent({ type: "cancelled" });
   await settle();
-  assert.equal([...doc.querySelectorAll(".queued-note")].filter((n) => !n.hidden).length, 2, "waiting messages stay queued after Stop");
+  assert.equal(doc.querySelectorAll("#waiting-block > li").length, 3, "all messages stay in the block after Stop");
 });
 
 test("reload with two waiting restores both bubbles and notes", async () => {
@@ -1526,4 +1533,109 @@ test("Stop shows during a foreign turn started elsewhere", async () => {
   await ctx.pollBusy();
   await settle();
   assert.equal(doc.querySelector("#cancel-button").hidden, true, "Stop hides after the foreign turn ends");
+});
+
+function countUserBubbles(doc, text) {
+  return [...doc.querySelectorAll("#transcript .turn-user")].filter((e) => e.textContent.trim() === text).length;
+}
+
+test("stored turn before started draws exactly one bubble", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, jobChannels, record } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  await sendFromComposer(doc, "hello");
+  record(turn(12, "user", [textPart("hello")]));
+  watch.pushEvent({ type: "turn", seq: 12, turn: turn(12, "user", [textPart("hello")]) });
+  await settle();
+  assert.equal(countUserBubbles(doc, "hello"), 1, "stored turn draws one bubble");
+  assert.equal(doc.querySelectorAll("#waiting-block > li").length, 0, "stored turn drops the waiting row");
+  jobChannels.get("job-1").pushEvent({ type: "started" });
+  jobChannels.get("job-1").pushEvent({ type: "text", text: "hi" });
+  jobChannels.get("job-1").pushEvent({ type: "done" });
+  jobChannels.get("job-1").close();
+  await settle();
+  assert.equal(countUserBubbles(doc, "hello"), 1, "started after stored turn adds no second bubble");
+});
+
+test("started before stored turn draws exactly one bubble", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, jobChannels, record } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  await sendFromComposer(doc, "hello");
+  jobChannels.get("job-1").pushEvent({ type: "started" });
+  await settle();
+  assert.equal(countUserBubbles(doc, "hello"), 0, "started alone draws no user bubble");
+  assert.equal([...doc.querySelectorAll("#waiting-block .queued-note")][0].textContent.includes("Running…"), true, "started only changes the label");
+  record(turn(12, "user", [textPart("hello")]));
+  watch.pushEvent({ type: "turn", seq: 12, turn: turn(12, "user", [textPart("hello")]) });
+  await settle();
+  assert.equal(countUserBubbles(doc, "hello"), 1, "stored turn draws exactly one bubble");
+  assert.equal(doc.querySelectorAll("#waiting-block > li").length, 0);
+});
+
+test("the same text three times drops only the oldest waiting job", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, jobChannels, record } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  await sendFromComposer(doc, "ok");
+  await sendFromComposer(doc, "ok");
+  await sendFromComposer(doc, "ok");
+  jobChannels.get("job-1").pushEvent({ type: "started" });
+  await settle();
+  assert.equal(doc.querySelectorAll("#waiting-block > li").length, 3, "started keeps all three rows");
+  record(turn(12, "user", [textPart("ok")]));
+  watch.pushEvent({ type: "turn", seq: 12, turn: turn(12, "user", [textPart("ok")]) });
+  await settle();
+  assert.equal(doc.querySelectorAll("#waiting-block > li").length, 2, "only the oldest ok leaves the block");
+  assert.equal(countUserBubbles(doc, "ok"), 1);
+});
+
+test("switch away and back, run to the end, leaves no leftovers", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, jobChannels, record } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  await sendFromComposer(doc, "one");
+  await sendFromComposer(doc, "two");
+  await sendFromComposer(doc, "three");
+  jobChannels.get("job-1").pushEvent({ type: "started" });
+  await settle();
+  await ctx.openAgent("second");
+  await settle();
+  await ctx.openAgent("demo");
+  await settle();
+  // The jobs are still running server-side; run each to the end.
+  for (const [i, [job, msg]] of [["job-1", "one"], ["job-2", "two"], ["job-3", "three"]].entries()) {
+    record(turn(12 + i, "user", [textPart(msg)]));
+    watch.pushEvent({ type: "turn", seq: 12 + i, turn: turn(12 + i, "user", [textPart(msg)]) });
+    jobChannels.get(job).pushEvent({ type: "started" });
+    jobChannels.get(job).pushEvent({ type: "text", text: "reply " + msg });
+    jobChannels.get(job).pushEvent({ type: "done" });
+    jobChannels.get(job).close();
+    await settle();
+  }
+  assert.equal(doc.querySelectorAll("#waiting-block > li").length, 0, "waiting block empty at the end");
+  assert.equal(doc.querySelectorAll('#transcript li.turn-model[data-optimistic="1"]').length, 0, "no optimistic model bubbles left");
+  for (const msg of ["one", "two", "three"]) {
+    assert.equal(countUserBubbles(doc, msg), 1, msg + " appears exactly once");
+  }
+});
+
+test("POST 502 drops the pending row and puts the text back", async () => {
+  const env = createEnv();
+  const { ctx, doc, envState } = env;
+  envState.failNextPost = 502;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  await sendFromComposer(doc, "do not lose me");
+  assert.equal(doc.querySelectorAll("#waiting-block > li").length, 0, "failed send leaves no pending row");
+  assert.equal(doc.querySelector("#message").value, "do not lose me", "text restored to the box");
 });
