@@ -2524,12 +2524,62 @@ $("#send-form").addEventListener("submit", async (e) => {
       showLogin();
       return;
     }
-    if (!res.ok || !res.body) {
+    if (!res.ok) {
       appendNote("Request failed (" + res.status + ")", true);
       sawTerminal = true;
       return;
     }
-    await readEvents(res.body, (ev) => {
+    const ack = await res.json();
+    if (!ack || !ack.job_id) {
+      appendNote("Request failed: no job id", true);
+      sawTerminal = true;
+      return;
+    }
+    let queuedNote = null;
+    const showQueued = (ahead) => {
+      if (!queuedNote) {
+        queuedNote = document.createElement("li");
+        queuedNote.className = "turn-note queued-note";
+        $("#transcript").appendChild(queuedNote);
+      }
+      queuedNote.replaceChildren();
+      const label = document.createElement("span");
+      label.textContent = ahead > 0 ? "Queued — " + ahead + " ahead" : "Queued — agent busy";
+      queuedNote.appendChild(label);
+      const withdraw = document.createElement("button");
+      withdraw.type = "button";
+      withdraw.className = "withdraw-button";
+      withdraw.textContent = "Withdraw";
+      withdraw.addEventListener("click", async () => {
+        await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(ack.job_id), {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        hideQueued();
+        appendNote("Queued message withdrawn.");
+      });
+      queuedNote.appendChild(withdraw);
+      queuedNote.hidden = false;
+      scrollTranscriptToBottom();
+    };
+    const hideQueued = () => {
+      if (queuedNote) {
+        queuedNote.hidden = true;
+      }
+    };
+    if (ack.queued) {
+      showQueued(ack.ahead || 0);
+    }
+    const evRes = await fetch("/api/agents/" + encodeURIComponent(agentId) + "/turns/" + encodeURIComponent(ack.job_id) + "/events", {
+      credentials: "same-origin",
+      signal: ac.signal,
+    });
+    if (!evRes.ok || !evRes.body) {
+      appendNote("Request failed (" + evRes.status + ")", true);
+      sawTerminal = true;
+      return;
+    }
+    await readEvents(evRes.body, (ev) => {
       switch (ev.type) {
         case "text":
           localState.streamText += ev.text;
@@ -2577,6 +2627,12 @@ $("#send-form").addEventListener("submit", async (e) => {
           }
           break;
         }
+        case "waiting":
+          showQueued(ev.ahead || 0);
+          break;
+        case "started":
+          hideQueued();
+          break;
         case "warning":
           appendNote("warning: " + ev.text, true);
           break;

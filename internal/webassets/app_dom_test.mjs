@@ -513,6 +513,9 @@ function createEnv() {
     }
     if (url.startsWith("/api/agents/demo/watch")) return { ok: true, status: 200, body: watch.body() };
     if (url === "/api/agents/demo/turns" && method === "POST") {
+      return { ok: true, status: 202, json: async () => ({ job_id: "job-1", queued: false, ahead: 0 }) };
+    }
+    if (url === "/api/agents/demo/turns/job-1/events") {
       return { ok: true, status: 200, body: turns.body() };
     }
     return { ok: false, status: 404, json: async () => ({}), text: async () => "" };

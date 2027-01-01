@@ -1814,3 +1814,5 @@ button {
 .casual-time-tooltip[hidden] {
   display: none;
 }
+
+.queued-note .withdraw-button { margin-left: 0.5em; }

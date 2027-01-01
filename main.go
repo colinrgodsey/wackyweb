@@ -282,14 +282,21 @@ func run() error {
 		defer pushWatcher.Wait()
 	}
 
+	queueJournal := ""
+	if dataDir != "" {
+		queueJournal = filepath.Join(dataDir, "queue-journal.jsonl")
+	} else if home, herr := os.UserHomeDir(); herr == nil {
+		queueJournal = filepath.Join(home, ".wackyweb", "queue-journal.jsonl")
+	}
 	gateway := httpapi.NewWithOptions(server, wsDir, httpapi.Options{
-		TokenStore:     tokenStore,
-		ExternalLinks:  cfg.ExternalLinks,
-		AppName:        appName,
-		PublicOrigin:   publicOrigin,
-		TrustedProxies: trustedProxies,
-		PushSender:     pushSender,
-		PushWatcher:    pushWatcher,
+		TokenStore:       tokenStore,
+		ExternalLinks:    cfg.ExternalLinks,
+		AppName:          appName,
+		PublicOrigin:     publicOrigin,
+		TrustedProxies:   trustedProxies,
+		PushSender:       pushSender,
+		PushWatcher:      pushWatcher,
+		QueueJournalPath: queueJournal,
 	})
 
 	lis, err := net.Listen("tcp", effectiveListen)
