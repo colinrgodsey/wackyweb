@@ -34,11 +34,13 @@ type turnEvent struct {
 // cannot carry a POST body, so the browser consumes this with fetch() and a streamed
 // reader instead, parsing the same "data: <json>\n\n" framing by hand.
 func eventFromChunk(resp *agentv1.AddAndGenerateTurnStreamResponse) (turnEvent, bool) {
+	if waiting, started, position := chunkSignal(resp); waiting || started {
+		if started {
+			return turnEvent{Type: "started"}, true
+		}
+		return turnEvent{Type: "waiting", Ahead: position}, true
+	}
 	switch {
-	case resp.GetWaiting():
-		return turnEvent{Type: "waiting", Ahead: int(resp.GetPosition())}, true
-	case resp.GetStarted():
-		return turnEvent{Type: "started"}, true
 	case resp.GetWarning() != "":
 		return turnEvent{Type: "warning", Text: resp.GetWarning()}, true
 	case resp.GetToolCall() != nil:

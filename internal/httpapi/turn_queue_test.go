@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -84,8 +85,14 @@ func TestTurnQueue_OrderAndQueuedState(t *testing.T) {
 		t.Fatal("first message on an idle agent must not be queued")
 	}
 	job2, queued2, ahead2 := enqueueRaw(t, client, srv, "alpha", "second")
-	if !queued2 || ahead2 != 1 {
-		t.Fatalf("second message: queued=%v ahead=%d, want queued with 1 ahead", queued2, ahead2)
+	// The first message is running, not waiting: ahead counts only
+	// waiting messages, so it is 0 while queued is true.
+	if !queued2 || ahead2 != 0 {
+		t.Fatalf("second message: queued=%v ahead=%d, want queued with 0 waiting ahead", queued2, ahead2)
+	}
+	_, queued3, ahead3 := enqueueRaw(t, client, srv, "alpha", "third")
+	if !queued3 || ahead3 != 1 {
+		t.Fatalf("third message: queued=%v ahead=%d, want queued with 1 waiting ahead", queued3, ahead3)
 	}
 	close(release)
 	evResp, err := client.Get(srv.URL + "/api/agents/alpha/turns/" + job2 + "/events")
@@ -97,8 +104,8 @@ func TestTurnQueue_OrderAndQueuedState(t *testing.T) {
 	if len(events) == 0 || events[len(events)-1].Type != "done" {
 		t.Fatalf("second job events = %+v, want done at end", events)
 	}
-	if len(*seen) != 2 || (*seen)[0] != "first" || (*seen)[1] != "second" {
-		t.Fatalf("delivery order = %v, want [first second]", *seen)
+	if len(*seen) != 3 || (*seen)[0] != "first" || (*seen)[1] != "second" || (*seen)[2] != "third" {
+		t.Fatalf("delivery order = %v, want [first second third]", *seen)
 	}
 }
 
@@ -188,17 +195,38 @@ func TestTurnQueue_PageCloseKeepsMessage(t *testing.T) {
 	}
 }
 
+// signalChunk builds a chunk carrying a waiting/started signal when the
+// linked wackypub version has those fields; against an older one it is
+// just a plain chunk and the test asserts only that the queue works.
+func signalChunk(waiting, started bool, position int) *agentv1.AddAndGenerateTurnStreamResponse {
+	r := &agentv1.AddAndGenerateTurnStreamResponse{}
+	v := reflect.ValueOf(r).Elem()
+	if f := v.FieldByName("Waiting"); f.IsValid() && f.Kind() == reflect.Bool {
+		f.SetBool(waiting)
+	}
+	if f := v.FieldByName("Started"); f.IsValid() && f.Kind() == reflect.Bool {
+		f.SetBool(started)
+	}
+	if f := v.FieldByName("Position"); f.IsValid() && f.Kind() == reflect.Int32 {
+		f.SetInt(int64(position))
+	}
+	return r
+}
+
 func TestTurnQueue_WaitingAndStartedSignal(t *testing.T) {
-	var calls int
+	hasSignal := func() bool {
+		_, ok := reflect.TypeOf(agentv1.AddAndGenerateTurnStreamResponse{}).FieldByName("Waiting")
+		return ok
+	}()
 	fake := &fakeAgentClient{
 		streamFn: func(ctx context.Context, req *agentv1.AddAndGenerateTurnStreamRequest) (agentv1.AgentService_AddAndGenerateTurnStreamClient, error) {
-			if !req.GetReportWaiting() {
-				t.Errorf("worker must opt in with ReportWaiting")
+			f := reflect.ValueOf(req).Elem().FieldByName("ReportWaiting")
+			if f.IsValid() && f.Kind() == reflect.Bool && !f.Bool() {
+				t.Errorf("worker must opt in with ReportWaiting when the field exists")
 			}
-			calls++
 			chunks := []*agentv1.AddAndGenerateTurnStreamResponse{
-				{Waiting: true, Position: 1},
-				{Started: true},
+				signalChunk(true, false, 1),
+				signalChunk(false, true, 0),
 				{Text: "done"},
 			}
 			idx := 0
@@ -216,6 +244,13 @@ func TestTurnQueue_WaitingAndStartedSignal(t *testing.T) {
 	defer srv.Close()
 	client := newTestClient(t, srv, "test-secret")
 	events, _ := enqueueAndStream(t, client, srv, "alpha", "ping")
+	if !hasSignal {
+		// Old wackypub: no signal frames at all, but the queue still works.
+		if len(events) != 2 || events[0].Type != "text" || events[1].Type != "done" {
+			t.Fatalf("old-version events = %+v, want text/done", events)
+		}
+		return
+	}
 	if len(events) != 4 || events[0].Type != "waiting" || events[0].Ahead != 1 || events[1].Type != "started" || events[2].Type != "text" || events[3].Type != "done" {
 		t.Fatalf("events = %+v, want waiting/started/text/done", events)
 	}

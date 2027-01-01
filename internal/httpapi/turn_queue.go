@@ -119,12 +119,13 @@ func (s *Server) runTurnJob(job *turnJob) {
 		tok := s.pushWatcher.BeginLocalTurn(job.agentID, strings.TrimSpace(job.pushEndpoint))
 		defer s.pushWatcher.EndLocalTurn(tok)
 	}
-	stream, err := s.agents.AddAndGenerateTurnStream(context.WithoutCancel(context.Background()), &agentv1.AddAndGenerateTurnStreamRequest{
-		AgentId:       job.agentID,
-		UserMessage:   job.message,
-		WorkspaceDir:  s.wsDir,
-		ReportWaiting: true,
-	})
+	req := &agentv1.AddAndGenerateTurnStreamRequest{
+		AgentId:      job.agentID,
+		UserMessage:  job.message,
+		WorkspaceDir: s.wsDir,
+	}
+	setReportWaiting(req)
+	stream, err := s.agents.AddAndGenerateTurnStream(context.WithoutCancel(context.Background()), req)
 	if err != nil {
 		job.publish(turnEvent{Type: "error", Error: "starting turn: " + err.Error()})
 		s.journalNote(job, "error")
@@ -154,7 +155,7 @@ func (s *Server) runTurnJob(job *turnJob) {
 // enqueueTurn creates a job, appends it to the agent's queue, journals
 // it, and wakes the worker. Returns the job and how many jobs are ahead
 // (including an active one).
-func (s *Server) enqueueTurn(agentID, message, pushEndpoint string) (*turnJob, int) {
+func (s *Server) enqueueTurn(agentID, message, pushEndpoint string) (*turnJob, int, bool) {
 	suffix := make([]byte, 8)
 	if _, err := rand.Read(suffix); err != nil {
 		panic(err)
@@ -169,10 +170,10 @@ func (s *Server) enqueueTurn(agentID, message, pushEndpoint string) (*turnJob, i
 	}
 	q := s.queueFor(agentID)
 	q.mu.Lock()
+	// ahead counts only waiting jobs: the turn currently running is
+	// not a waiter and must not inflate the number.
 	ahead := len(q.pending)
-	if q.active != nil {
-		ahead++
-	}
+	queued := ahead > 0 || q.active != nil
 	q.pending = append(q.pending, job)
 	q.mu.Unlock()
 	select {
@@ -180,7 +181,7 @@ func (s *Server) enqueueTurn(agentID, message, pushEndpoint string) (*turnJob, i
 	default:
 	}
 	s.journalNote(job, "waiting")
-	return job, ahead
+	return job, ahead, queued
 }
 
 // withdrawTurn removes a waiting job (not the active one).
@@ -216,12 +217,12 @@ func (s *Server) handleEnqueueTurn(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request: message is required", http.StatusBadRequest)
 		return
 	}
-	job, ahead := s.enqueueTurn(id, body.Message, strings.TrimSpace(body.PushEndpoint))
+	job, ahead, queued := s.enqueueTurn(id, body.Message, strings.TrimSpace(body.PushEndpoint))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"job_id": job.id,
-		"queued": ahead > 0,
+		"queued": queued,
 		"ahead":  ahead,
 	})
 }

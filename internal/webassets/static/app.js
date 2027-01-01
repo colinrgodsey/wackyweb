@@ -2580,6 +2580,9 @@ $("#send-form").addEventListener("submit", async (e) => {
       return;
     }
     await readEvents(evRes.body, (ev) => {
+      // Anything but a waiting notice means the turn has begun, so the
+      // Queued state clears even against a wackypub with no signal.
+      if (ev.type !== "waiting") hideQueued();
       switch (ev.type) {
         case "text":
           localState.streamText += ev.text;
