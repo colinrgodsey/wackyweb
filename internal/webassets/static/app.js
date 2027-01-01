@@ -911,9 +911,9 @@ async function restoreWaitingJobs(id, gen, signal) {
           if (!evRes.ok || !evRes.body) return;
           await readEvents(evRes.body, (ev) => {
             if (ev.type === "waiting") {
-              setWaitingJob(job.job_id, { ahead: ev.ahead || 0 });
+              updateWaitingJob(job.job_id, { ahead: ev.ahead || 0 });
             } else if (ev.type === "started") {
-              setWaitingJob(job.job_id, { started: true });
+              updateWaitingJob(job.job_id, { started: true });
             } else if (ev.type === "done" || ev.type === "cancelled" || ev.type === "error" || ev.type === "withdrawn") {
               dropWaitingJob(job.job_id);
             }
@@ -2604,7 +2604,7 @@ function renderWaitingBlock() {
     const note = document.createElement("li");
     note.className = "turn-note queued-note";
     const label = document.createElement("span");
-    label.textContent = job.started ? "Running…" : job.ahead > 0 ? "Queued — " + job.ahead + " ahead" : "Queued — agent busy";
+    label.textContent = !job.jobId ? "Sending…" : job.started ? "Running…" : job.ahead > 0 ? "Queued — " + job.ahead + " ahead" : "Queued — agent busy";
     note.appendChild(label);
     if (job.withdrawable && job.jobId && !job.started) {
       const withdraw = document.createElement("button");
@@ -2626,10 +2626,19 @@ function renderWaitingBlock() {
   block.hidden = !any;
 }
 
+// Only sending and restoreWaitingJobs may create a row; updates
+// (started, waiting, ahead) never resurrect a dropped one.
 function setWaitingJob(key, patch) {
   const job = waitingJobs.get(key) || { agentId: currentAgent, message: "", ahead: 0, withdrawable: false, jobId: null };
   Object.assign(job, patch);
   waitingJobs.set(key, job);
+  renderWaitingBlock();
+}
+
+function updateWaitingJob(key, patch) {
+  const job = waitingJobs.get(key);
+  if (!job) return;
+  Object.assign(job, patch);
   renderWaitingBlock();
 }
 
@@ -2717,6 +2726,13 @@ async function doSend(message, agentId) {
     });
     const failSend = (noteText) => {
       dropWaitingJob(pendingKey);
+      if (streamAbort === ac) {
+        streamAbort = null;
+        localStreamAgent = null;
+        localStreamHasText = false;
+        localStreamSince = "";
+        activeLocalTurn = null;
+      }
       if (noteText) appendNote(noteText, true);
       // Put the text back so a failed send is not lost.
       if (!$("#message").value.trim()) {
@@ -2752,6 +2768,13 @@ async function doSend(message, agentId) {
     consumeEvents(localState, ack.job_id, agentId, message);
   } catch (err) {
     dropWaitingJob(pendingKey);
+    if (streamAbort === ac) {
+      streamAbort = null;
+      localStreamAgent = null;
+      localStreamHasText = false;
+      localStreamSince = "";
+      activeLocalTurn = null;
+    }
     if (err.name !== "AbortError" && !$("#message").value.trim()) {
       $("#message").value = message;
       resizeComposer();
@@ -2807,11 +2830,11 @@ async function consumeEvents(localState, jobId, agentId, message) {
     await readEvents(evRes.body, (ev) => {
       switch (ev.type) {
         case "waiting":
-          setWaitingJob(jobId, { ahead: ev.ahead || 0 });
+          updateWaitingJob(jobId, { ahead: ev.ahead || 0 });
           break;
         case "started":
           localState.started = true;
-          setWaitingJob(jobId, { started: true });
+          updateWaitingJob(jobId, { started: true });
           break;
         case "text":
           ensureModelBubble();

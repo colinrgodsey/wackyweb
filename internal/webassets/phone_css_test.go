@@ -32,4 +32,7 @@ func TestWaitingBlockStaysOnScreen(t *testing.T) {
 	if !strings.Contains(css, "-webkit-line-clamp: 3") {
 		t.Fatal("waiting rows must clamp to three lines")
 	}
+	if !strings.Contains(css, "padding-bottom: 0") {
+		t.Fatal("waiting rows must drop bottom padding so the fourth line cannot peek out")
+	}
 }

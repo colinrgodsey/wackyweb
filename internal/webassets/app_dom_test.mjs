@@ -1639,3 +1639,21 @@ test("POST 502 drops the pending row and puts the text back", async () => {
   assert.equal(doc.querySelectorAll("#waiting-block > li").length, 0, "failed send leaves no pending row");
   assert.equal(doc.querySelector("#message").value, "do not lose me", "text restored to the box");
 });
+
+test("stored turn first, then started: no empty Running row resurrects", async () => {
+  const env = createEnv();
+  const { ctx, doc, watch, jobChannels, record } = env;
+  await ctx.loadAgents();
+  await ctx.openAgent("demo");
+  await settle();
+  await sendFromComposer(doc, "hello");
+  record(turn(12, "user", [textPart("hello")]));
+  watch.pushEvent({ type: "turn", seq: 12, turn: turn(12, "user", [textPart("hello")]) });
+  await settle();
+  assert.equal(doc.querySelectorAll("#waiting-block > li").length, 0, "stored turn drops the row");
+  jobChannels.get("job-1").pushEvent({ type: "started" });
+  await settle();
+  assert.equal(doc.querySelectorAll("#waiting-block > li").length, 0, "started must not recreate the row");
+  assert.equal(doc.querySelector("#waiting-block").hidden, true, "waiting block stays hidden");
+  assert.equal(countUserBubbles(doc, "hello"), 1);
+});

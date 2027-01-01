@@ -1854,6 +1854,9 @@ button {
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  /* Padding is inside the clipped box, so bottom padding would
+     peek out below the third line. */
+  padding-bottom: 0;
 }
 
 .waiting-block .turn-user {
