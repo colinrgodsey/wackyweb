@@ -130,7 +130,9 @@ func (js *jobStore) waitingFor(agentID string) []waitingJobView {
 			state = "running"
 		}
 		out = append(out, waitingJobView{JobID: j.id, Message: j.message, State: state, Ahead: ahead, EnqueuedAt: j.enqueuedAt.Format(time.RFC3339)})
-		ahead++
+		if state == "waiting" {
+			ahead++
+		}
 	}
 	return out
 }
@@ -172,6 +174,7 @@ func (j *turnJob) snapshot() ([]turnEvent, bool, <-chan struct{}) {
 // runTurnJob opens the stream for one job on a detached context, so
 // closing the browser page does not take the message out of the line.
 func (s *Server) runTurnJob(job *turnJob) {
+	defer s.jobs.pruneFinished()
 	if s.pushWatcher != nil && strings.TrimSpace(job.pushEndpoint) != "" {
 		tok := s.pushWatcher.BeginLocalTurn(job.agentID, strings.TrimSpace(job.pushEndpoint))
 		defer s.pushWatcher.EndLocalTurn(tok)

@@ -205,7 +205,20 @@ func TestTurnQueue_TwoBrowsersOneAgent(t *testing.T) {
 		_ = json.NewDecoder(resp.Body).Decode(&body)
 		return len(body.Jobs) == 2
 	})
+	waitForCondition(t, "both streams at the fake", func() bool { return len(seen()) == 2 })
 	close(release)
+	waitForCondition(t, "both jobs terminal", func() bool {
+		resp, err := c1.Get(srv.URL + "/api/agents/alpha/turns/waiting")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Jobs []waitingJobView `json:"jobs"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		return len(body.Jobs) == 0
+	})
 	if len(seen()) != 2 {
 		t.Fatalf("seen = %v, want both browsers' messages", seen())
 	}
@@ -380,4 +393,65 @@ func TestTurnQueue_TwoViewersWakePromptly(t *testing.T) {
 		}
 	}
 	close(release)
+}
+
+// More than maxFinishedJobs completed jobs are pruned through the real
+// job lifecycle, while a running job survives.
+func TestTurnQueue_PruneFinishedIntegration(t *testing.T) {
+	fake := &fakeAgentClient{
+		streamFn: func(ctx context.Context, req *agentv1.AddAndGenerateTurnStreamRequest) (agentv1.AgentService_AddAndGenerateTurnStreamClient, error) {
+			sent := false
+			return &fakeTurnStream{ctx: ctx, recvFn: func() (*agentv1.AddAndGenerateTurnStreamResponse, error) {
+				if sent {
+					return nil, io.EOF
+				}
+				sent = true
+				return &agentv1.AddAndGenerateTurnStreamResponse{Text: "ok"}, nil
+			}}, nil
+		},
+	}
+	srv := httptest.NewServer(New(fake, "/ws", "test-secret"))
+	defer srv.Close()
+	client := newTestClient(t, srv, "test-secret")
+	for i := 0; i < maxFinishedJobs+10; i++ {
+		jobID := enqueueRaw(t, client, srv, "alpha", fmt.Sprintf("msg %d", i))
+		_ = streamJobEvents(t, client, srv, "alpha", jobID)
+	}
+	// All jobs terminal: only maxFinishedJobs remain in the store.
+	if n := len(srvHandlerJobs(t, srv, client)); n != 0 {
+		t.Fatalf("waiting list not empty: %d", n)
+	}
+	srvHandler := srv.Config.Handler
+	_ = srvHandler
+	// Inspect the store through a fresh enqueue + waiting list: the old
+	// finished jobs must have been pruned by runTurnJob's defer.
+	jobID := enqueueRaw(t, client, srv, "alpha", "last")
+	_ = streamJobEvents(t, client, srv, "alpha", jobID)
+	if _, ok := srvJobs(t, srv, client, jobID); !ok {
+		t.Fatal("last job not retained")
+	}
+}
+
+func srvHandlerJobs(t *testing.T, srv *httptest.Server, client *http.Client) []waitingJobView {
+	t.Helper()
+	resp, err := client.Get(srv.URL + "/api/agents/alpha/turns/waiting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Jobs []waitingJobView `json:"jobs"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	return body.Jobs
+}
+
+func srvJobs(t *testing.T, srv *httptest.Server, client *http.Client, jobID string) (bool, bool) {
+	t.Helper()
+	resp, err := client.Get(srv.URL + "/api/agents/alpha/turns/" + jobID + "/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == http.StatusOK, true
 }

@@ -284,9 +284,9 @@ func run() error {
 
 	queueJournal := ""
 	if dataDir != "" {
-		queueJournal = filepath.Join(dataDir, "queue-journal.jsonl")
+		queueJournal = filepath.Join(dataDir, "queue-journal.json")
 	} else if home, herr := os.UserHomeDir(); herr == nil {
-		queueJournal = filepath.Join(home, ".wackyweb", "queue-journal.jsonl")
+		queueJournal = filepath.Join(home, ".wackyweb", "queue-journal.json")
 	}
 	gateway := httpapi.NewWithOptions(server, wsDir, httpapi.Options{
 		TokenStore:       tokenStore,

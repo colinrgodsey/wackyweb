@@ -31,6 +31,7 @@ let seenSeqs = new Set();
 let historyGen = 0;
 let tailModelState = null;
 let streamAbort = null;
+let restoreAbortControllers = [];
 let activeLocalTurn = null;
 let watchAbort = null;
 let watchReconnectTimer = null;
@@ -884,7 +885,7 @@ function updateAgentTurnCount(agentId, count) {
 // restoreWaitingJobs re-renders messages that are waiting in wackypub's
 // line (or already running) for this agent, so a reload or a second
 // browser sees them with their text and state.
-async function restoreWaitingJobs(id, gen) {
+async function restoreWaitingJobs(id, gen, signal) {
   try {
     const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/waiting", { credentials: "same-origin" });
     if (!res.ok) return;
@@ -896,25 +897,27 @@ async function restoreWaitingJobs(id, gen) {
       note.className = "turn-note queued-note";
       const label = document.createElement("span");
       note.appendChild(label);
+      let withdrawBtn = null;
       const setLabel = (ahead, state) => {
         label.textContent = state === "running" || ahead < 0
           ? "Running"
           : ahead > 0 ? "Queued - " + ahead + " ahead" : "Queued";
+        if (withdrawBtn && state === "running") withdrawBtn.hidden = true;
       };
       setLabel(job.ahead ?? -1, job.state);
       if (body.signalSupported && job.state === "waiting") {
-        const withdraw = document.createElement("button");
-        withdraw.type = "button";
-        withdraw.className = "withdraw-button";
-        withdraw.textContent = "Withdraw";
-        withdraw.addEventListener("click", async () => {
+        withdrawBtn = document.createElement("button");
+        withdrawBtn.type = "button";
+        withdrawBtn.className = "withdraw-button";
+        withdrawBtn.textContent = "Withdraw";
+        withdrawBtn.addEventListener("click", async () => {
           const del = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id), {
             method: "DELETE",
             credentials: "same-origin",
           });
           if (del.ok) note.remove();
         });
-        note.appendChild(withdraw);
+        note.appendChild(withdrawBtn);
       }
       $("#transcript").appendChild(note);
       scrollTranscriptToBottom();
@@ -922,7 +925,7 @@ async function restoreWaitingJobs(id, gen) {
       // when the turn starts or finishes.
       (async () => {
         try {
-          const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id) + "/events", { credentials: "same-origin" });
+          const res = await fetch("/api/agents/" + encodeURIComponent(id) + "/turns/" + encodeURIComponent(job.job_id) + "/events", { credentials: "same-origin", signal });
           if (!res.ok || !res.body) return;
           await readEvents(res.body, (ev) => {
             if (ev.type === "waiting") setLabel(ev.ahead || 0, "waiting");
@@ -997,6 +1000,8 @@ async function dismissLost(id, jobId) {
 
 async function openAgent(id) {
   if (streamAbort) streamAbort.abort();
+  for (const c of restoreAbortControllers) c.abort();
+  restoreAbortControllers = [];
   stopSessionWatch();
   clearLiveWatchTurn();
   historyGen++;
@@ -1035,7 +1040,9 @@ async function openAgent(id) {
   await syncHistory(id, false);
   if (currentAgent !== id || historyGen !== gen) return;
   updateBusyUI();
-  await restoreWaitingJobs(id, gen);
+  const restoreAbort = new AbortController();
+  restoreAbortControllers.push(restoreAbort);
+  await restoreWaitingJobs(id, gen, restoreAbort.signal);
   await restoreLostJobs(id, gen);
   startSessionWatch(id);
 }
@@ -2673,7 +2680,7 @@ $("#send-form").addEventListener("submit", async (e) => {
         });
         if (del.ok) {
           hideQueued();
-          appendNote("Queued message withdrawn.");
+          // The "withdrawn" SSE frame prints the note exactly once.
         }
       });
       queuedNote.appendChild(withdraw);
